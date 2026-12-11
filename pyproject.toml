@@ -7,10 +7,12 @@ authors = [
     { name = "Nicholas M. Synovic", email = "nicholas.synovic@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "gitpython>=3.2.1",
+]
 
 [project.scripts]
-prime = "prime:main"
+prime = "prime.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]
