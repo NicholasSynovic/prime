@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "gitpython>=3.2.1",
+    "progress>=1.6.1",
     "sqlalchemy>=2.1.10",
 ]
 

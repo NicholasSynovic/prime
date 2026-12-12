@@ -7,6 +7,7 @@ from prime.init import init
 
 
 def cli() -> Namespace:
+    # Top level parser
     parser: ArgumentParser = ArgumentParser(
         prog="prime",
         description="Process Internal MEtrics of git repositories",

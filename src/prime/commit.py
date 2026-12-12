@@ -117,3 +117,32 @@ def commit(args: Namespace) -> None:
         processed,
         db.db_path,
     )
+
+
+def write_commits(
+    self,
+    rows: Iterable[CommitRow],
+    *,
+    batch_size: int = 5_000,
+) -> int:
+    """Write commit batches and return the number of rows processed."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    if not self.db_path.is_file():
+        raise FileNotFoundError(f"Database file not found: {self.db_path}")
+
+    table = self.metadata.tables.get("commits")
+    if table is None:
+        table = Table("commits", MetaData(), autoload_with=self.engine)
+
+    statement = sqlite_insert(table).on_conflict_do_nothing(
+        index_elements=[table.c.commit_oid],
+    )
+
+    processed = 0
+    for batch in batched(rows, batch_size):
+        with self.engine.begin() as conn:
+            conn.execute(statement, [asdict(row) for row in batch])
+        processed += len(batch)
+
+    return processed

@@ -1,6 +1,4 @@
-from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +17,16 @@ from sqlalchemy import (
     false,
     select,
 )
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from prime import get_version
 
 
 @dataclass
 class PrimeConfigTable:
+    """
+    Database table for the prime config
+    """
+
     repo_path: Path
     enable_optimizations: bool
     git_version: str = git.__version__
@@ -40,6 +41,10 @@ class PrimeConfigTable:
 
 @dataclass
 class CommitRow:
+    """
+    Individual rows of the commits table
+    """
+
     commit_oid: str
     tree_oid: str
     author_name: str
@@ -56,9 +61,12 @@ class CommitRow:
 
 
 class DB:
+    """
+    Database to store prime information
+    """
+
     def __init__(self, db_path: Path) -> None:
         self.db_path: Path = db_path.absolute()
-
         self.engine: Engine = create_engine(f"sqlite:///{self.db_path}")
         self.metadata: MetaData = MetaData()
 
@@ -109,7 +117,9 @@ class DB:
         table_name: str,
         data: Any,
     ) -> None:
-        table = self.metadata.tables[table_name]
+        # Get database table
+        table: Table = self.metadata.tables[table_name]
+
         row = asdict(data)
 
         if isinstance(data, PrimeConfigTable):
@@ -136,31 +146,3 @@ class DB:
             git_version=row["git_version"],
             prime_version=row["prime_version"],
         )
-
-    def write_commits(
-        self,
-        rows: Iterable[CommitRow],
-        *,
-        batch_size: int = 5_000,
-    ) -> int:
-        """Write commit batches and return the number of rows processed."""
-        if batch_size < 1:
-            raise ValueError("batch_size must be at least 1")
-        if not self.db_path.is_file():
-            raise FileNotFoundError(f"Database file not found: {self.db_path}")
-
-        table = self.metadata.tables.get("commits")
-        if table is None:
-            table = Table("commits", MetaData(), autoload_with=self.engine)
-
-        statement = sqlite_insert(table).on_conflict_do_nothing(
-            index_elements=[table.c.commit_oid],
-        )
-
-        processed = 0
-        for batch in batched(rows, batch_size):
-            with self.engine.begin() as conn:
-                conn.execute(statement, [asdict(row) for row in batch])
-            processed += len(batch)
-
-        return processed
