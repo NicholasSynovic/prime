@@ -3,6 +3,8 @@ from pathlib import Path
 
 from git import InvalidGitRepositoryError, Repo
 
+from prime.db import DB, PrimeConfigTable
+
 
 def check_if_git_repo(repo_path: Path) -> Repo:
     repo: Repo = Repo(path=repo_path.absolute())
@@ -46,12 +48,19 @@ def init(args: Namespace) -> None:
     # Check if the input path is a git repo
     repo: Repo = check_if_git_repo(repo_path=args.input)
 
-    # If the primt db exists, raise an error
+    # If the prime db exists, raise an error
     if check_prime_db(db_path=args.output):
         raise FileExistsError(f"{args.output} already exists")
     else:
-        Path(args.output).absolute().write_text("hello world")
+        db: DB = DB(db_path=args.output)
+        db.create_tables()
 
     # If repo optimizations are enabled, check the status
     if args.enable_optimizations:
         enable_repo_optimizations(repo=repo)
+
+    data: PrimeConfigTable = PrimeConfigTable(
+        repo_path=Path(repo.common_dir).absolute(),
+        enable_optimizations=args.enable_optimizations,
+    )
+    db.write_table(table_name="prime_config", data=data)
