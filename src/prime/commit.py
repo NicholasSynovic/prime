@@ -1,10 +1,11 @@
 import logging
-from collections.abc import Iterable, Iterator
+from argparse import Namespace
+from collections.abc import Iterator
 from pathlib import Path
 
 from git import Repo
 
-from db import DB, CommitRow
+from prime.db import DB, CommitRow
 
 logger = logging.getLogger(__name__)
 
@@ -86,30 +87,33 @@ def parse_commit(oid: str, payload: bytes) -> CommitRow:
     )
 
 
-def commit(
-    repo_path: Path,
-    commit_oids: Iterable[str] | None = None,
-) -> Iterator[CommitRow]:
-    db: DB = DB()
-
+def iter_commits(repo: Repo) -> Iterator[CommitRow]:
     """Yield one row per full commit OID, or per --all commit if omitted."""
-    with Repo(repo_path) as repo:
-        # Keep this Repo local to the iterator so the batch process is opened
-        # under this environment and isn't shared with another consumer.
-        with repo.git.custom_environment(GIT_NO_REPLACE_OBJECTS="1"):
-            if commit_oids is None:
-                commit_oids = repo.git.rev_list(
-                    "--all", "--", c="core.commitGraph=true"
-                ).splitlines()
+    with repo.git.custom_environment(GIT_NO_REPLACE_OBJECTS="1"):
+        commit_oids = (
+            repo.git(c="core.commitGraph=true").rev_list("--all", "--").splitlines()
+        )
+        for requested_oid in commit_oids:
+            oid, object_type, size, payload = repo.git.get_object_data(requested_oid)
+            if object_type != b"commit":
+                raise ValueError(f"{requested_oid}: expected commit, got {object_type}")
 
-            for requested_oid in commit_oids:
-                oid, object_type, size, payload = repo.git.get_object_data(
-                    requested_oid
-                )
-                if object_type != "commit":
-                    raise ValueError(
-                        f"{requested_oid}: expected commit, got {object_type}"
-                    )
-                if len(payload) != size:
-                    raise ValueError(f"{oid}: incomplete commit payload")
-                yield parse_commit(oid, payload)
+            oid_text = oid.decode("ascii")
+
+            if len(payload) != size:
+                raise ValueError(f"{oid_text}: incomplete commit payload")
+            yield parse_commit(oid_text, payload)
+
+
+def commit(args: Namespace) -> None:
+    db = DB(db_path=Path(args.input))
+    config = db.get_prime_config()
+
+    with config.get_repo() as repo:
+        processed = db.write_commits(iter_commits(repo=repo))
+
+    logger.info(
+        "Processed %d commits in %s (existing commits skipped)",
+        processed,
+        db.db_path,
+    )
