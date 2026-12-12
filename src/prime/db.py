@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     false,
+    select,
 )
 
 from prime import get_version
@@ -29,6 +30,9 @@ class PrimeConfigTable:
 
     def set_repo_path(self, repo: Repo) -> None:
         self.repo_path = Path(repo.common_dir).absolute()
+
+    def get_repo(self) -> Repo:
+        return Repo(path=self.repo_path)
 
 
 @dataclass
@@ -110,3 +114,22 @@ class DB:
 
         with self.engine.begin() as conn:
             conn.execute(table.insert(), row)
+
+    def get_prime_config(self) -> PrimeConfigTable:
+        """Read the single configuration row from an existing database."""
+        if not self.db_path.is_file():
+            raise FileNotFoundError(f"Database file not found: {self.db_path}")
+
+        with self.engine.connect() as conn:
+            table = Table("prime_config", MetaData(), autoload_with=conn)
+            row = conn.execute(select(table)).mappings().one_or_none()
+
+        if row is None:
+            raise LookupError(f"No prime_config row in {self.db_path}")
+
+        return PrimeConfigTable(
+            repo_path=Path(row["repo_path"]),
+            enable_optimizations=row["enable_optimizations"],
+            git_version=row["git_version"],
+            prime_version=row["prime_version"],
+        )
