@@ -1,3 +1,9 @@
+"""Provide the Prime command-line interface for mining Git repositories.
+
+Use :py:func:`~prime.main.cli` to parse command-line arguments without
+running a command, or :py:func:`~prime.main.main` to parse and dispatch them.
+"""
+
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 
@@ -7,6 +13,28 @@ from prime.init import init
 
 
 def cli() -> Namespace:
+    """Parse Prime's command-line arguments from ``sys.argv``.
+
+    The ``init`` command takes a repository input path and a database output
+    path. Its ``enable_optimizations`` flag defaults to ``False``. The
+    ``commit`` command takes a Prime database input path. Paths are converted
+    to :py:class:`pathlib.Path` objects but are not checked for existence here.
+
+    :returns: The selected command and its arguments.
+    :raises SystemExit: If help or version information is requested, or if
+        the command-line arguments are invalid.
+    :raises importlib.metadata.PackageNotFoundError: If Prime's distribution
+        metadata cannot be found while configuring the version option.
+
+    >>> import sys
+    >>> from pathlib import Path
+    >>> from unittest.mock import patch
+    >>> from prime.main import cli
+    >>> with patch.object(sys, "argv", ["prime", "commit", "-i", "prime.db"]):
+    ...     args = cli()
+    >>> args.command, args.input == Path("prime.db")
+    ('commit', True)
+    """
     # Top level parser
     parser: ArgumentParser = ArgumentParser(
         prog="prime",
@@ -70,6 +98,12 @@ def cli() -> Namespace:
 
 
 def main() -> None:
+    """Parse command-line arguments and run the selected command.
+
+    Dispatch ``init`` to initialize Prime for a repository, or ``commit``
+    to extract commit information using an existing Prime database.
+    Parsing exits and command-handler exceptions propagate to the caller.
+    """
     args: Namespace = cli()
 
     match args.command:
