@@ -1,0 +1,118 @@
+erDiagram
+    COMMITS ||--o{ COMMIT_PARENTS : "owns ordered parent edges"
+    COMMITS o|..o{ COMMIT_PARENTS : "resolves parent OID if imported"
+    COMMITS ||--o{ COMMIT_DIFFS : "has comparisons"
+    COMMIT_PARENTS o|--o{ COMMIT_DIFFS : "supplies parent baseline"
+    COMMIT_DIFFS ||--o{ PATH_CHANGES : "contains"
+    COMMITS ||--o{ COMMIT_TRAILERS : "has parsed trailers"
+    COMMITS ||--o{ SIGNATURE_CHECKS : "has verification results"
+
+    CAPTURE_SNAPSHOTS ||--o{ REFS : "records"
+    CAPTURE_SNAPSHOTS ||--o{ COMMIT_NOTES : "records"
+    CAPTURE_SNAPSHOTS ||--o{ REFLOG_ENTRIES : "records"
+    CAPTURE_SNAPSHOTS ||--o{ MAILMAP_RULES : "records"
+
+    COMMITS o|..o{ REFS : "optionally resolves peeled target"
+    COMMITS o|..o{ COMMIT_NOTES : "optionally resolves annotated object"
+    COMMITS o|..o{ REFLOG_ENTRIES : "optionally resolves new target"
+
+    PRIME_CONFIG {
+        INTEGER id PK "singleton; must equal 1"
+        TEXT repo_path
+        BOOLEAN enable_optimizations
+        TEXT object_format
+        TEXT gitpython_version
+        TEXT prime_version
+    }
+
+    COMMITS {
+        TEXT commit_oid PK
+        TEXT tree_oid
+        TEXT author_fields "name, email, epoch, offset"
+        TEXT committer_fields "name, email, epoch, offset"
+        TEXT message_encoding "nullable"
+        TEXT message_text "decoded projection"
+        BLOB raw_commit "NOT NULL"
+    }
+
+    COMMIT_PARENTS {
+        TEXT commit_oid PK, FK
+        INTEGER parent_index PK
+        TEXT parent_commit_oid "retained even if not imported"
+    }
+
+    COMMIT_DIFFS {
+        INTEGER diff_id PK
+        TEXT commit_oid FK
+        INTEGER parent_index FK "composite with commit_oid; NULL for root"
+        TEXT baseline_kind "parent or empty_tree"
+        TEXT diff_profile
+        TEXT status
+    }
+
+    PATH_CHANGES {
+        INTEGER diff_id PK, FK
+        INTEGER change_index PK
+        BLOB old_path
+        BLOB new_path
+        TEXT change_type
+        INTEGER similarity_score
+    }
+
+    CAPTURE_SNAPSHOTS {
+        INTEGER snapshot_id PK
+        INTEGER captured_at_epoch
+        TEXT source
+        TEXT git_version
+        TEXT capture_scope
+    }
+
+    REFS {
+        INTEGER snapshot_id PK, FK
+        TEXT ref_context PK
+        TEXT ref_name PK
+        TEXT target_object_oid
+        TEXT symbolic_target
+        TEXT peeled_object_oid
+    }
+
+    COMMIT_NOTES {
+        INTEGER snapshot_id PK, FK
+        TEXT notes_ref PK
+        TEXT annotated_object_oid PK
+        TEXT notes_ref_tip_oid
+        TEXT note_blob_oid
+        BLOB note_content
+    }
+
+    REFLOG_ENTRIES {
+        INTEGER snapshot_id PK, FK
+        TEXT ref_context PK
+        TEXT ref_name PK
+        INTEGER ordinal PK
+        TEXT old_object_oid
+        TEXT new_object_oid
+    }
+
+    MAILMAP_RULES {
+        INTEGER snapshot_id PK, FK
+        INTEGER rule_ordinal PK
+        TEXT match_email
+        TEXT canonical_email
+    }
+
+    COMMIT_TRAILERS {
+        TEXT commit_oid PK, FK
+        TEXT parser_profile PK
+        INTEGER ordinal PK
+        TEXT trailer_key
+        TEXT trailer_value
+    }
+
+    SIGNATURE_CHECKS {
+        INTEGER check_id PK
+        TEXT commit_oid FK
+        INTEGER checked_at_epoch
+        TEXT verifier_context
+        TEXT status
+    }
