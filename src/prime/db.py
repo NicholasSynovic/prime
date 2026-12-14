@@ -5,6 +5,7 @@ from pathlib import Path
 
 import git
 from git import Repo
+from loguru import logger
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -417,12 +418,15 @@ class DB:
 
         self._define_commit_related_tables()
 
+        logger.debug("Ensuring Prime tables exist in {}", self.db_path)
         self.metadata.create_all(bind=self.engine)
+        logger.debug("Prime schema creation check completed for {}", self.db_path)
 
     def get_prime_config(self) -> PrimeConfigTable:
         """Read the repository configuration from an existing database."""
         if not self.db_path.is_file():
             raise FileNotFoundError(f"Database file not found: {self.db_path}")
+        logger.debug("Reading Prime configuration from {}", self.db_path)
 
         with self.engine.connect() as conn:
             table = Table("prime_config", MetaData(), autoload_with=conn)
@@ -449,6 +453,11 @@ class DB:
 
         if row is None:
             raise LookupError(f"No prime_config row in {self.db_path}")
+        logger.debug(
+            "Read Prime configuration from {} (object format: {})",
+            self.db_path,
+            row["object_format"],
+        )
 
         return PrimeConfigTable(
             repo_path=Path(row["repo_path"]),
@@ -470,6 +479,8 @@ class DB:
 
         with self.engine.begin() as conn:
             conn.execute(table.insert(), row)
+
+        logger.debug("Saved Prime configuration in {}", self.db_path)
 
     def write_commits(
         self,
@@ -507,9 +518,6 @@ class DB:
                 "check the database path and whether the schema needs a migration"
             ) from exc
 
-        commits = self.metadata.tables["commits"]
-        parents = self.metadata.tables["commit_parents"]
-
         insert_commit = sqlite_insert(commits).on_conflict_do_nothing(
             index_elements=[commits.c.commit_oid],
         )
@@ -519,8 +527,15 @@ class DB:
 
         source = iter(rows)
         processed = 0
+        batch_number = 0
+        logger.debug(
+            "Starting commit writes to {} (batch size: {})",
+            self.db_path,
+            batch_size,
+        )
 
         while batch := list(islice(source, batch_size)):
+            batch_number += 1
             with self.engine.begin() as conn:
                 for item in batch:
                     oid = item.row.commit_oid
@@ -562,5 +577,12 @@ class DB:
                         raise RuntimeError(f"{oid}: stored parent edges differ")
 
             processed += len(batch)
+            logger.debug(
+                "Committed batch {} to {}: {} commits processed ({} total)",
+                batch_number,
+                self.db_path,
+                len(batch),
+                processed,
+            )
 
         return processed

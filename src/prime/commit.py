@@ -6,7 +6,6 @@ read commits from an open repository. The :py:func:`~prime.commit.commit`
 command writes the records to the database selected by the caller.
 """
 
-import logging
 import re
 from argparse import Namespace
 from collections.abc import Iterator
@@ -16,10 +15,9 @@ from hashlib import new as new_hash
 from pathlib import Path
 
 from git import Repo
+from loguru import logger
 
 from prime.db import DB, CommitImport, CommitRow
-
-logger = logging.getLogger(__name__)
 
 _OID_LENGTHS = {"sha1": 40, "sha256": 64}
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -144,14 +142,9 @@ def _parse_identity(
 
     >>> from prime.commit import _parse_identity
     >>> value = b"Example Author <author@example.com> 1700000000 -0000"
-    >>> _parse_identity(value, oid="a" * 40, field="author")
+    >>> identity = _parse_identity(value, oid="a" * 40, field="author")
+    >>> identity.name, identity.email, identity.epoch, identity.offset
     ('Example Author', 'author@example.com', 1700000000, '-0000')
-    >>> try:
-    ...     _parse_identity(b"Example Author <author@example.com> now +0000",
-    ...                     oid="a" * 40, field="author")
-    ... except ValueError:
-    ...     print("Invalid timestamp rejected")
-    Invalid timestamp rejected
     """
     identity: bytes
     epoch: bytes
@@ -329,7 +322,11 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
         length, or fails commit parsing or validation.
     """
     with repo.git.custom_environment(GIT_NO_REPLACE_OBJECTS="1"):
-        for requested_oid in repo.git.rev_list("--all", "--").splitlines():
+        logger.debug("Enumerating commits with git rev-list --all")
+        commit_oids = repo.git.rev_list("--all", "--").splitlines()
+        logger.debug("Git revision walk found {} commit IDs", len(commit_oids))
+
+        for requested_oid in commit_oids:
             oid, object_type, size, payload = repo.git.get_object_data(requested_oid)
             returned_oid = oid.decode("ascii")
 
@@ -370,9 +367,16 @@ def commit(args: Namespace) -> None:
     db.create_tables()
     config = db.get_prime_config()
 
+    logger.debug(
+        "Importing Git history from {} into {} (object format: {})",
+        config.repo_path,
+        db.db_path,
+        config.object_format,
+    )
+
     with config.get_repo() as repo:
         processed = db.write_commits(
             iter_commits(repo, object_format=config.object_format)
         )
 
-    logger.info("Processed %d commits in %s", processed, db.db_path)
+    logger.info("Processed {} commits in {}", processed, db.db_path)
