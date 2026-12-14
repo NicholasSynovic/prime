@@ -342,7 +342,7 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
             yield parse_commit(returned_oid, payload, object_format=object_format)
 
 
-def commit(args: Namespace) -> None:
+def commits(args: Namespace) -> None:
     """Import commit metadata and direct parent edges into a Prime database.
 
     Create any missing tables before reading the database's saved repository

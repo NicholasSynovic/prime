@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -466,6 +466,73 @@ class DB:
             gitpython_version=row["gitpython_version"],
             prime_version=row["prime_version"],
         )
+
+    def get_commits(self, *, batch_size: int = 5_000) -> Iterator[list[CommitRow]]:
+        """Yield stored commits in batches ordered by commit object ID.
+
+        Read only from the existing database. Release the database connection
+        before yielding each batch so the caller can write derived rows between
+        batches. The final batch may contain fewer than ``batch_size`` rows.
+        An empty table yields no batches.
+
+        Validation and database access begin when iteration starts. Batches do
+        not share a single read snapshot; avoid changing the ``commits`` table
+        during iteration if you need a stable scan.
+
+        :param batch_size: Maximum number of commits to yield per batch.
+        :yields: A nonempty list of stored commit rows, including raw payloads.
+        :raises ValueError: If ``batch_size`` is less than one.
+        :raises FileNotFoundError: If the database file does not exist.
+        :raises RuntimeError: If the database has no ``commits`` table.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        if not self.db_path.is_file():
+            raise FileNotFoundError(f"Database file not found: {self.db_path}")
+
+        try:
+            with self.engine.connect() as conn:
+                commits = Table("commits", MetaData(), autoload_with=conn)
+        except NoSuchTableError as exc:
+            raise RuntimeError(
+                f"{self.db_path} is missing the commits table; "
+                "check the database path and whether the schema needs a migration"
+            ) from exc
+
+        base_query = select(commits).order_by(commits.c.commit_oid).limit(batch_size)
+        last_oid: str | None = None
+        batch_number = 0
+
+        logger.debug(
+            "Reading commits from {} (batch size: {})",
+            self.db_path,
+            batch_size,
+        )
+
+        while True:
+            query = base_query
+            if last_oid is not None:
+                query = query.where(commits.c.commit_oid > last_oid)
+
+            with self.engine.connect() as conn:
+                batch = [CommitRow(**row) for row in conn.execute(query).mappings()]
+
+            if not batch:
+                return
+
+            last_oid = batch[-1].commit_oid
+            is_final_batch = len(batch) < batch_size
+            batch_number += 1
+            logger.debug(
+                "Read commit batch {} from {}: {} rows",
+                batch_number,
+                self.db_path,
+                len(batch),
+            )
+            yield batch
+
+            if is_final_batch:
+                return
 
     def write_prime_config(self, data: PrimeConfigTable) -> None:
         """Insert the configuration without replacing an existing row."""

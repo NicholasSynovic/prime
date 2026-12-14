@@ -11,7 +11,7 @@ from pathlib import Path
 from loguru import logger
 
 from prime import get_version
-from prime.commit import commit
+from prime.commits import commits
 from prime.init import init
 
 
@@ -97,11 +97,11 @@ def cli() -> Namespace:
     )
 
     # commit subcommand
-    commit: ArgumentParser = commands.add_parser(
-        name="commit",
+    commits: ArgumentParser = commands.add_parser(
+        name="commits",
         help="Extract commit information from a repository",
     )
-    commit.add_argument(
+    commits.add_argument(
         "-i",
         "--input",
         type=Path,
@@ -135,8 +135,8 @@ def main() -> None:
     match args.command:
         case "init":
             init(args=args)
-        case "commit":
-            commit(args=args)
+        case "commits":
+            commits(args=args)
         case _:
             print("Not implemented")
 
