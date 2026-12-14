@@ -4,8 +4,11 @@ Use :py:func:`~prime.main.cli` to parse command-line arguments without
 running a command, or :py:func:`~prime.main.main` to parse and dispatch them.
 """
 
+import sys
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
+
+from loguru import logger
 
 from prime import get_version
 from prime.commit import commit
@@ -19,8 +22,11 @@ def cli() -> Namespace:
     path. Its ``enable_optimizations`` flag defaults to ``False``. The
     ``commit`` command takes a Prime database input path. Paths are converted
     to :py:class:`pathlib.Path` objects but are not checked for existence here.
+    The top-level ``--log-level`` option defaults to ``INFO``. When supplied,
+    it must appear before the subcommand. This function parses the option
+    but does not configure logging.
 
-    :returns: The selected command and its arguments.
+    :returns: The selected command, its arguments, and the requested log level.
     :raises SystemExit: If help or version information is requested, or if
         the command-line arguments are invalid.
     :raises importlib.metadata.PackageNotFoundError: If Prime's distribution
@@ -34,12 +40,21 @@ def cli() -> Namespace:
     ...     args = cli()
     >>> args.command, args.input == Path("prime.db")
     ('commit', True)
+    >>> args.log_level
+    'INFO'
     """
     # Top level parser
     parser: ArgumentParser = ArgumentParser(
         prog="prime",
         description="Process Internal MEtrics of git repositories",
         epilog="Created by Nicholas M. Synovic",
+    )
+
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="INFO",
+        help="Minimum level for messages logged to stderr (default: INFO)",
     )
 
     parser.add_argument(
@@ -98,13 +113,24 @@ def cli() -> Namespace:
 
 
 def main() -> None:
-    """Parse command-line arguments and run the selected command.
+    """Parse arguments, configure stderr logging, and run a Prime command.
 
-    Dispatch ``init`` to initialize Prime for a repository, or ``commit``
-    to extract commit information using an existing Prime database.
-    Parsing exits and command-handler exceptions propagate to the caller.
+    After successful parsing, configure Loguru at the requested log level
+    and dispatch ``init`` or ``commit``. Help, version, and argument-error
+    exits occur before logging is configured. Command-handler exceptions
+    propagate to the caller.
     """
     args: Namespace = cli()
+
+    logger.remove()
+    logger.add(
+        sys.stderr,
+        level=args.log_level,
+        format="{time:HH:mm:ss} | {level: <8} | {message}",
+        diagnose=False,
+    )
+
+    logger.debug("Running Prime command: {}", args.command)
 
     match args.command:
         case "init":

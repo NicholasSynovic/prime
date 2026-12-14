@@ -9,6 +9,7 @@ from argparse import Namespace
 from pathlib import Path
 
 from git import InvalidGitRepositoryError, Repo
+from loguru import logger
 
 from prime.db import DB, PrimeConfigTable
 
@@ -61,8 +62,7 @@ def check_repo_optimizations(repo: Repo) -> bool:
     :param repo: Repository to inspect.
     :returns: ``False`` if ``core.commitGraph`` is explicitly ``false``.
         Otherwise, return whether either commit-graph file is present.
-    :raises git.exc.GitCommandError: If a Git command fails, including when
-        the configuration lookup exits unsuccessfully with no value set.
+    :raises git.exc.GitCommandError: If a Git command fail.
     """
     # Check if the git config has enabled the commit graph
     if (
@@ -89,22 +89,27 @@ def check_repo_optimizations(repo: Repo) -> bool:
 def enable_repo_optimizations(repo: Repo) -> None:
     """Write and verify a commit graph for the repository.
 
-    Print a progress message before each Git operation. The graph is written
-    from reachable commits before verification runs. This function does not
-    set ``core.commitGraph``.
+    Log an informational progress message before each Git operation. The graph is written
+     from reachable commits before verification runs. This function does not
+     set ``core.commitGraph``.
 
-    :param repo: Repository whose commit graph to write and verify.
-    :raises git.exc.GitCommandError: If writing or verifying the graph fails.
+     :param repo: Repository whose commit graph to write and verify.
+     :raises git.exc.GitCommandError: If writing or verifying the graph fails.
     """
     git_dir: Path = Path(repo.common_dir).absolute()
 
-    print(f"Writing commit graph to {git_dir} ...")
+    logger.info("Writing commit graph in {}", git_dir)
     repo.git.commit_graph("write", "--reachable")
 
-    print(f"Verifying commit graph in {git_dir} ...")
+    logger.info("Verifying commit graph in {}", git_dir)
     repo.git.commit_graph("verify")
 
 
+@logger.catch(
+    reraise=True,
+    exclude=(FileExistsError, InvalidGitRepositoryError),
+    message="Prime initialization failed",
+)
 def init(args: Namespace) -> None:
     """Create and configure a Prime database for a non-bare Git repository.
 
@@ -123,6 +128,8 @@ def init(args: Namespace) -> None:
     configuration insert. If a later step fails, the database can remain
     on disk without a configuration row.
 
+    Log successful initialization after saving the configuration row.
+
     :param args: Parsed ``init`` arguments. ``input`` is the repository path,
         ``output`` is the database path, and ``enable_optimizations`` controls
         whether to write and verify a commit graph.
@@ -136,15 +143,17 @@ def init(args: Namespace) -> None:
         ``core.commitGraph`` is unset.
     :raises ValueError: If the reported storage hash algorithm is unsupported.
     """
+    logger.debug("Opening Git repository at {}", args.input)
     # Check if the input path is a git repo
     repo: Repo = check_if_git_repo(repo_path=args.input)
 
     # If the prime db exists, raise an error
     if check_prime_db(db_path=args.output):
         raise FileExistsError(f"{args.output} already exists")
-    else:
-        db: DB = DB(db_path=args.output)
-        db.create_tables()
+
+    db: DB = DB(db_path=args.output)
+    logger.debug("Creating Prime database tables at {}", db.db_path)
+    db.create_tables()
 
     # Write and verify the commit graph if requested.
     if args.enable_optimizations:
@@ -152,10 +161,20 @@ def init(args: Namespace) -> None:
 
     # Get repo object format
     object_format: str = PrimeConfigTable.read_object_format(repo=repo)
+    logger.debug("Repository object format: {}", object_format)
+
+    # Check if optimizations are enabled
+    optimizations_detected = check_repo_optimizations(repo=repo)
+    logger.debug(
+        "Commit graph detected and enabled: {}",
+        optimizations_detected,
+    )
 
     pct_data: PrimeConfigTable = PrimeConfigTable(
         repo_path=Path(repo.common_dir).absolute(),
-        enable_optimizations=check_repo_optimizations(repo=repo),
+        enable_optimizations=optimizations_detected,
         object_format=object_format,
     )
     db.write_prime_config(data=pct_data)
+
+    logger.info("Initialized Prime database at {}", db.db_path)
