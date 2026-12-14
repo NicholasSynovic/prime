@@ -11,6 +11,7 @@ from pathlib import Path
 from loguru import logger
 
 from prime import get_version
+from prime.backfill import backfill
 from prime.commits import commits
 from prime.init import init
 
@@ -109,6 +110,19 @@ def cli() -> Namespace:
         help="Path to prime database",
     )
 
+    # backfill subcommand
+    backfill: ArgumentParser = commands.add_parser(
+        name="backfill",
+        help="Backfill commit information from the database",
+    )
+    backfill.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to prime database",
+    )
+
     return parser.parse_args()
 
 
@@ -137,6 +151,8 @@ def main() -> None:
             init(args=args)
         case "commits":
             commits(args=args)
+        case "backfill":
+            backfill(args=args)
         case _:
             print("Not implemented")
 
