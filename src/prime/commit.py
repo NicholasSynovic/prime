@@ -1,4 +1,10 @@
-"""Import commit objects and ordered ancestry into a Prime database."""
+"""Import Git commit metadata and ordered parent IDs into a Prime database.
+
+Use :py:func:`~prime.commit.parse_commit` to inspect a raw commit payload
+without opening a repository, or :py:func:`~prime.commit.iter_commits` to
+read commits from an open repository. The :py:func:`~prime.commit.commit`
+command writes the records to the database selected by the caller.
+"""
 
 import logging
 from argparse import Namespace
@@ -17,6 +23,23 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 def _decode_text(data: bytes, encoding: str) -> str:
+    """Decode bytes with the requested encoding, falling back to UTF-8.
+
+    If the encoding is unknown or decoding fails with a Unicode error,
+    decode as UTF-8 and replace invalid byte sequences with U+FFFD.
+
+    :param data: Bytes to decode.
+    :param encoding: Codec name to try first.
+    :returns: The decoded text.
+
+    >>> from prime.commit import _decode_text
+    >>> _decode_text(bytes([233]), "latin-1") == "é"
+    True
+    >>> _decode_text(bytes([255]), "ascii") == chr(0xFFFD)
+    True
+    >>> _decode_text(b"hello", "not-a-real-codec")
+    'hello'
+    """
     try:
         return data.decode(encoding)
     except (LookupError, UnicodeError):
@@ -24,12 +47,60 @@ def _decode_text(data: bytes, encoding: str) -> str:
 
 
 def _validate_oid(value: str, *, length: int, field: str) -> str:
+    """Check that an object ID has the expected lowercase hexadecimal form.
+
+    Check only the string's form, not whether the object exists or matches
+    a payload.
+
+    :param value: Object ID to check.
+    :param length: Required number of hexadecimal characters.
+    :param field: Label identifying the field in error messages.
+    :returns: The original object ID, unchanged.
+    :raises ValueError: If the length differs or a character is not a
+        lowercase hexadecimal digit.
+
+    >>> from prime.commit import _validate_oid
+    >>> oid = "a1" * 20
+    >>> _validate_oid(oid, length=40, field="tree") == oid
+    True
+    >>> try:
+    ...     _validate_oid(oid.upper(), length=40, field="tree")
+    ... except ValueError:
+    ...     print("Uppercase object ID rejected")
+    Uppercase object ID rejected
+    """
     if len(value) != length or any(char not in _HEX_DIGITS for char in value):
         raise ValueError(f"{field}: invalid full object ID {value!r}")
     return value
 
 
 def _parse_identity(value: bytes, *, oid: str, field: str) -> tuple[str, str, int, str]:
+    """Parse the value of a Git author or committer header.
+
+    Preserve spaces in the name. Decode the name and email as UTF-8
+    with replacement for invalid bytes. Return the timezone offset
+    token as ASCII text without normalizing it or validating its range.
+
+    :param value: Header value containing the name, angle-bracketed email,
+        epoch timestamp, and timezone offset token.
+    :param oid: Commit object ID to include in error messages.
+    :param field: Header name to include in error messages.
+    :returns: The name, email, epoch timestamp in seconds, and original
+        timezone offset token, in that order.
+    :raises ValueError: If the identity cannot be split as expected, the
+        timestamp cannot be parsed as an integer, or the offset is not ASCII.
+
+    >>> from prime.commit import _parse_identity
+    >>> value = b"Example Author <author@example.com> 1700000000 -0000"
+    >>> _parse_identity(value, oid="a" * 40, field="author")
+    ('Example Author', 'author@example.com', 1700000000, '-0000')
+    >>> try:
+    ...     _parse_identity(b"Example Author <author@example.com> now +0000",
+    ...                     oid="a" * 40, field="author")
+    ... except ValueError:
+    ...     print("Invalid timestamp rejected")
+    Invalid timestamp rejected
+    """
     try:
         identity, epoch, offset = value.rsplit(b" ", 2)
         if not identity.endswith(b">"):
@@ -46,14 +117,45 @@ def _parse_identity(value: bytes, *, oid: str, field: str) -> tuple[str, str, in
 
 
 def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImport:
-    """Validate a commit object and extract its metadata and direct parents.
+    r"""Verify a commit's object ID and extract its metadata and direct parents.
 
-    :param oid: Full object ID of the commit.
-    :param payload: Exact uncompressed commit payload, without object framing.
-    :param object_format: Repository storage hash algorithm.
-    :returns: The commit row and its parent OIDs in header order.
-    :raises ValueError: If the object format, object ID, or required commit
-        metadata is invalid, or the payload does not match the object ID.
+    Preserve the original payload and the author and committer timezone
+    offset tokens. Decode identity names and emails as UTF-8. Decode the
+    message using its declared encoding, or UTF-8 if none is declared.
+    When decoding fails, fall back to UTF-8 with replacement characters.
+
+    Parent OIDs retain their header order. This function does not look up
+    the tree or parent objects.
+
+    :param oid: Full lowercase hexadecimal object ID of the commit.
+    :param payload: Exact uncompressed commit payload, excluding the Git
+        object type and length prefix.
+    :param object_format: Repository storage hash algorithm, ``sha1`` or
+        ``sha256``.
+    :returns: The parsed commit row and its ordered direct parent OIDs.
+    :raises ValueError: If the object format is unsupported, an object ID
+        is invalid, the payload does not hash to ``oid``, or the parser
+        encounters missing, malformed, or duplicate metadata headers.
+
+    >>> from hashlib import sha1
+    >>> from prime.commit import parse_commit
+    >>> first, second = "2" * 40, "1" * 40
+    >>> identity = b"Example Author <author@example.com> 0 +0000"
+    >>> payload = b"\n".join([
+    ...     b"tree " + b"a" * 40,
+    ...     b"parent " + first.encode("ascii"),
+    ...     b"parent " + second.encode("ascii"),
+    ...     b"author " + identity,
+    ...     b"committer " + identity,
+    ...     b"",
+    ...     b"Merge example\n",
+    ... ])
+    >>> oid = sha1(f"commit {len(payload)}\0".encode("ascii") + payload).hexdigest()
+    >>> record = parse_commit(oid, payload, object_format="sha1")
+    >>> record.parent_oids == (first, second)
+    True
+    >>> record.row.raw_commit == payload
+    True
     """
     oid_length = _OID_LENGTHS.get(object_format)
     if oid_length is None:
@@ -135,16 +237,22 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImpor
 
 
 def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
-    """Yield validated commit records from the repository's ``--all`` walk.
+    """Yield validated commit records from Git's ``rev-list --all`` walk.
 
-    Get parent IDs from the original commit object, not from traversal
-    output. A shallow boundary can therefore retain its recorded parents
-    even when their objects are unavailable.
+    Disable replacement objects during traversal and object reads. Load
+    the revision list before yielding records, then read commit payloads
+    one at a time. Take parent OIDs from the original commit headers, so
+    a shallow boundary can retain parent OIDs even when their objects
+    are unavailable.
 
-    :param repo: Repository to read.
-    :param object_format: Repository storage hash algorithm.
-    :returns: An iterator over commit records and ordered parent OIDs.
-    :raises ValueError: If Git returns an unexpected object or invalid data.
+    :param repo: Open repository to read. Keep it open until iteration ends.
+    :param object_format: Repository storage hash algorithm, ``sha1`` or
+        ``sha256``.
+    :yields: A parsed commit row and its ordered direct parent OIDs.
+    :raises git.exc.GitCommandError: If Git fails to enumerate the history
+        or read an object.
+    :raises ValueError: If an object has an unexpected ID, type, or payload
+        length, or fails commit parsing or validation.
     """
     with repo.git.custom_environment(GIT_NO_REPLACE_OBJECTS="1"):
         for requested_oid in repo.git.rev_list("--all", "--").splitlines():
@@ -164,10 +272,25 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
 
 
 def commit(args: Namespace) -> None:
-    """Import commit metadata and direct parents into an existing database.
+    """Import commit metadata and direct parent edges into a Prime database.
+
+    Create any missing tables before reading the database's saved repository
+    configuration. This can create a database file at the supplied path, but
+    it does not initialize a configuration row or migrate existing tables.
+    The import requires a saved configuration to proceed.
+
+    Write commits and parent edges in batches. If a batch fails, earlier
+    committed batches remain in the database. On success, log the number
+    of processed commits, including commits already present.
 
     :param args: Parsed ``commit`` arguments. ``input`` is the path to the
-        Prime database; its configuration identifies the source repository.
+        Prime database whose configuration identifies the source repository.
+    :raises LookupError: If the database has no saved configuration row.
+    :raises RuntimeError: If the configuration schema requires migration or
+        stored commit data conflicts with the imported payload or parent edges.
+    :raises ValueError: If the repository's storage hash algorithm is
+        unsupported or differs from the saved value, or a commit fails
+        validation.
     """
     db = DB(db_path=Path(args.input))
     db.create_tables()
