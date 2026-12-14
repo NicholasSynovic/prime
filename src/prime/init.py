@@ -98,27 +98,35 @@ def enable_repo_optimizations(repo: Repo) -> None:
 
 
 def init(args: Namespace) -> None:
-    """Create and configure a Prime database for a Git repository.
+    """Create and configure a Prime database for a non-bare Git repository.
 
-    Open the input repository, create the output database tables, and
-    optionally write and verify the repository's commit graph. Then store
-    the absolute path to the common Git directory and the requested
-    optimization flag in the database.
+    Open the input repository and create the output database tables. If
+    requested, write and verify the repository's commit graph. Then read
+    the repository's storage hash algorithm and check for a commit graph,
+    even if none was requested.
 
-    Database tables are created before the optional Git operations. If a
-    later step fails, the output database can remain without a configuration
-    row.
+    Store the absolute path to the common Git directory, the storage hash
+    algorithm, and the result of the commit-graph check. The stored
+    ``enable_optimizations`` value reflects whether a graph file was found
+    and ``core.commitGraph`` was not explicitly disabled. It does not record
+    the command-line flag or certify that the graph is valid.
+
+    The database tables are created before the Git operations and the
+    configuration insert. If a later step fails, the database can remain
+    on disk without a configuration row.
 
     :param args: Parsed ``init`` arguments. ``input`` is the repository path,
-        ``output`` is the database path, and ``enable_optimizations``
-        controls whether to write and verify the commit graph.
-    :raises git.exc.NoSuchPathError: If the input repository path does not
-        exist.
-    :raises git.exc.InvalidGitRepositoryError: If GitPython cannot open the
-        input as a repository or the repository is bare.
+        ``output`` is the database path, and ``enable_optimizations`` controls
+        whether to write and verify a commit graph.
+    :raises git.exc.NoSuchPathError: If the input repository path does not exist.
+    :raises git.exc.InvalidGitRepositoryError: If the input is not a Git
+        repository or the repository is bare.
     :raises FileExistsError: If the output path already points to a file.
-    :raises git.exc.GitCommandError: If a requested commit-graph operation
-        fails.
+    :raises git.exc.GitCommandError: If a Git command fails while writing,
+        verifying, or checking for a commit graph, or while reading the
+        storage hash algorithm. The graph check can also fail if
+        ``core.commitGraph`` is unset.
+    :raises ValueError: If the reported storage hash algorithm is unsupported.
     """
     # Check if the input path is a git repo
     repo: Repo = check_if_git_repo(repo_path=args.input)
@@ -130,12 +138,16 @@ def init(args: Namespace) -> None:
         db: DB = DB(db_path=args.output)
         db.create_tables()
 
-    # If repo optimizations are enabled, check the status
+    # Write and verify the commit graph if requested.
     if args.enable_optimizations:
         enable_repo_optimizations(repo=repo)
 
-    data: PrimeConfigTable = PrimeConfigTable(
+    # Get repo object format
+    object_format: str = PrimeConfigTable.read_object_format(repo=repo)
+
+    pct_data: PrimeConfigTable = PrimeConfigTable(
         repo_path=Path(repo.common_dir).absolute(),
         enable_optimizations=check_repo_optimizations(repo=repo),
+        object_format=object_format,
     )
-    db.write_table(table_name="prime_config", data=data)
+    db.write_prime_config(data=pct_data)
