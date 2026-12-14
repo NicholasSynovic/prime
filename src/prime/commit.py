@@ -7,8 +7,11 @@ command writes the records to the database selected by the caller.
 """
 
 import logging
+import re
 from argparse import Namespace
 from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from hashlib import new as new_hash
 from pathlib import Path
 
@@ -20,6 +23,50 @@ logger = logging.getLogger(__name__)
 
 _OID_LENGTHS = {"sha1": 40, "sha256": 64}
 _HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+@dataclass
+class Identity:
+    name: str
+    email: str
+    epoch: int
+    offset: str
+
+    @property
+    def recorded_at(self) -> datetime:
+        """Return the recorded instant in the identity's fixed UTC offset.
+
+        Preserve the original offset token in ``offset``. In the returned
+        datetime, ``-0000`` and ``+0000`` both represent zero offset.
+
+        :returns: The timezone-aware datetime for the recorded epoch.
+        :raises ValueError: If the offset is not a valid ``±HHMM`` token.
+
+        >>> from prime.commit import Identity
+        >>> identity = Identity("Example Author", "author@example.com", 0, "-0330")
+        >>> identity.recorded_at.isoformat()
+        '1969-12-31T20:30:00-03:30'
+        >>> identity.recorded_at.timestamp() == identity.epoch
+        True
+        """
+        if re.fullmatch(r"[+-][0-9]{4}", self.offset) is None:
+            raise ValueError(f"Invalid Git timezone offset: {self.offset!r}")
+
+        hours: int = int(self.offset[1:3])
+        minutes: int = int(self.offset[3:5])
+
+        # Check for valid hours and minutes
+        if hours > 23 or minutes > 59:
+            raise ValueError(f"Invalid Git timezone offset: {self.offset!r}")
+
+        # Set the sign based on the offset value
+        sign = -1 if self.offset[0] == "-" else 1
+
+        # Create the timezone object
+        tz: timezone = timezone(timedelta(minutes=sign * (hours * 60 + minutes)))
+
+        # Compute the datetime
+        return datetime.fromtimestamp(self.epoch, tz=tz)
 
 
 def _decode_text(data: bytes, encoding: str) -> str:
@@ -41,9 +88,9 @@ def _decode_text(data: bytes, encoding: str) -> str:
     'hello'
     """
     try:
-        return data.decode(encoding)
+        return data.decode(encoding=encoding)
     except (LookupError, UnicodeError):
-        return data.decode("utf-8", errors="replace")
+        return data.decode(encoding="utf-8", errors="replace")
 
 
 def _validate_oid(value: str, *, length: int, field: str) -> str:
@@ -74,7 +121,12 @@ def _validate_oid(value: str, *, length: int, field: str) -> str:
     return value
 
 
-def _parse_identity(value: bytes, *, oid: str, field: str) -> tuple[str, str, int, str]:
+def _parse_identity(
+    value: bytes,
+    *,
+    oid: str,
+    field: str,
+) -> Identity:
     """Parse the value of a Git author or committer header.
 
     Preserve spaces in the name. Decode the name and email as UTF-8
@@ -101,19 +153,36 @@ def _parse_identity(value: bytes, *, oid: str, field: str) -> tuple[str, str, in
     ...     print("Invalid timestamp rejected")
     Invalid timestamp rejected
     """
+    identity: bytes
+    epoch: bytes
+    offset: bytes
+    name: bytes
+    email: bytes
     try:
+        # Split from right to left, seperating out the identity (name + email),
+        # epoch, and offset
         identity, epoch, offset = value.rsplit(b" ", 2)
+
+        # Check to make sure that the email delimitter closes properly. Raises
+        # ValueError if there are any errors
         if not identity.endswith(b">"):
             raise ValueError("missing closing email delimiter")
+
+        # Split again from the right to extract the name and email. Names can
+        # have more than one space, so splitting on the first deliminater
+        # garuntees that names are kept in check.
         name, email = identity[:-1].rsplit(b" <", 1)
-        return (
-            _decode_text(name, "utf-8"),
-            _decode_text(email, "utf-8"),
-            int(epoch),
-            offset.decode("ascii"),
-        )
+
     except ValueError as exc:
         raise ValueError(f"{oid}: malformed {field} identity") from exc
+
+    # Return decoded data
+    return Identity(
+        name=_decode_text(name, "utf-8"),
+        email=_decode_text(email, "utf-8"),
+        epoch=int(epoch),
+        offset=offset.decode("ascii"),
+    )
 
 
 def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImport:
@@ -208,26 +277,31 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImpor
         length=oid_length,
         field=f"{oid}: tree",
     )
-    author_name, author_email, author_epoch, author_offset = _parse_identity(
-        fields[b"author"], oid=oid, field="author"
+    author_identity: Identity = _parse_identity(
+        fields[b"author"],
+        oid=oid,
+        field="author",
     )
-    committer_name, committer_email, committer_epoch, committer_offset = (
-        _parse_identity(fields[b"committer"], oid=oid, field="committer")
+    committer_identity: Identity = _parse_identity(
+        fields[b"committer"],
+        oid=oid,
+        field="committer",
     )
+
     encoding = fields[b"encoding"].decode("ascii") if b"encoding" in fields else None
 
     return CommitImport(
         row=CommitRow(
             commit_oid=oid,
             tree_oid=tree_oid,
-            author_name=author_name,
-            author_email=author_email,
-            author_epoch=author_epoch,
-            author_tz_offset=author_offset,
-            committer_name=committer_name,
-            committer_email=committer_email,
-            committer_epoch=committer_epoch,
-            committer_tz_offset=committer_offset,
+            author_name=author_identity.name,
+            author_email=author_identity.email,
+            author_epoch=author_identity.epoch,
+            author_tz_offset=author_identity.offset,
+            committer_name=committer_identity.name,
+            committer_email=committer_identity.email,
+            committer_epoch=committer_identity.epoch,
+            committer_tz_offset=committer_identity.offset,
             message_encoding=encoding,
             message_text=_decode_text(message, encoding or "utf-8"),
             raw_commit=payload,
