@@ -65,7 +65,15 @@ def check_repo_optimizations(repo: Repo) -> bool:
         the configuration lookup exits unsuccessfully with no value set.
     """
     # Check if the git config has enabled the commit graph
-    if repo.git.config("--type=bool", "--get", "core.commitGraph") == "false":
+    if (
+        repo.git.config(
+            "--type=bool",
+            "--default=true",
+            "--get",
+            "core.commitGraph",
+        )
+        == "false"
+    ):
         return False
 
     # Identify if the commit graph is present
