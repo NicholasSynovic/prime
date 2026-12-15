@@ -1,5 +1,3 @@
-"""Backfill commit trailers from payloads stored in a Prime database."""
-
 import os
 from argparse import Namespace
 from pathlib import Path
@@ -10,14 +8,8 @@ from git.exc import GitCommandError
 from loguru import logger
 from sqlalchemy import MetaData, Table, delete
 
-from prime.db import DB
-
-
-def _decode(data: bytes, encoding: str | None) -> str:
-    try:
-        return data.decode(encoding or "utf-8")
-    except (LookupError, UnicodeError):
-        return data.decode("utf-8", errors="replace")
+from prime.db.relational import RelationalDB
+from prime.utils import decode_text
 
 
 def backfill(args: Namespace) -> None:
@@ -26,7 +18,7 @@ def backfill(args: Namespace) -> None:
     :param args: Parsed arguments with ``input`` pointing to the Prime
         database and an optional ``batch_size`` (default: 5000).
     """
-    db = DB(db_path=Path(args.input))
+    db = RelationalDB(db_path=Path(args.input))
     batch_size = getattr(args, "batch_size", 5_000)
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
@@ -93,8 +85,8 @@ def backfill(args: Namespace) -> None:
                             "commit_oid": commit.commit_oid,
                             "parser_profile": profile,
                             "ordinal": ordinal,
-                            "trailer_key": _decode(key, commit.message_encoding),
-                            "trailer_value": _decode(
+                            "trailer_key": decode_text(key, commit.message_encoding),
+                            "trailer_value": decode_text(
                                 value.removeprefix(b" "), commit.message_encoding
                             ),
                         }

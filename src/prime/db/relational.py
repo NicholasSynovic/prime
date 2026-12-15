@@ -329,20 +329,12 @@ class RelationalDB:
         )
         Index("ix_reflog_entries_new_commit_oid", reflogs.c.new_commit_oid)
 
-    def _reflect_commit_write_tables(self) -> tuple[Table, Table]:
-        """Load the commit and parent table definitions from the database."""
-        commits: Table = Table(
-            "commits",
+    def _reflect_table(self, table_name: str) -> Table:
+        return Table(
+            table_name,
             self.metadata,
             autoload_with=self.engine,
         )
-        parents: Table = Table(
-            "commit_parents",
-            self.metadata,
-            autoload_with=self.engine,
-        )
-
-        return commits, parents
 
     def create_tables(self) -> None:
         """Register the Prime schema and create any missing tables.
@@ -375,7 +367,7 @@ class RelationalDB:
             raise FileNotFoundError(f"Database file not found: {self.db_path}")
         self.create_tables()
 
-    def get_prime_config_table(self) -> PrimeConfigTable:
+    def get_prime_config_table(self) -> PrimeConfigTable | None:
         """Read the saved prime configuration.
 
         :returns: The saved configuration, or ``None`` if no row exists.
@@ -451,9 +443,8 @@ class RelationalDB:
         processed_rows: int = 0
 
         # Reflect the current state of the commits and parents table
-        commits: Table
-        parents: Table
-        commits, parents = self._reflect_commit_write_tables()
+        commits: Table = self._reflect_table(table_name="commits")
+        parents: Table = self._reflect_table(table_name="commit_parents")
 
         # Build Insert ojects to simplify writing to the table
         insert_commit: Insert = sqlite_insert(commits).on_conflict_do_nothing(

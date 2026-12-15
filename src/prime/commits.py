@@ -19,6 +19,7 @@ from loguru import logger
 
 from prime.db import CommitRow, CommitRowImport, PrimeConfigTable
 from prime.db.relational import RelationalDB
+from prime.utils import decode_text
 
 _OID_LENGTHS = {"sha1": 40, "sha256": 64}
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -66,30 +67,6 @@ class Identity:
 
         # Compute the datetime
         return datetime.fromtimestamp(self.epoch, tz=tz)
-
-
-def _decode_text(data: bytes, encoding: str) -> str:
-    """Decode bytes with the requested encoding, falling back to UTF-8.
-
-    If the encoding is unknown or decoding fails with a Unicode error,
-    decode as UTF-8 and replace invalid byte sequences with U+FFFD.
-
-    :param data: Bytes to decode.
-    :param encoding: Codec name to try first.
-    :returns: The decoded text.
-
-    >>> from prime.commit import _decode_text
-    >>> _decode_text(bytes([233]), "latin-1") == "é"
-    True
-    >>> _decode_text(bytes([255]), "ascii") == chr(0xFFFD)
-    True
-    >>> _decode_text(b"hello", "not-a-real-codec")
-    'hello'
-    """
-    try:
-        return data.decode(encoding=encoding)
-    except (LookupError, UnicodeError):
-        return data.decode(encoding="utf-8", errors="replace")
 
 
 def _validate_oid(value: str, *, length: int, field: str) -> str:
@@ -172,8 +149,8 @@ def _parse_identity(
 
     # Return decoded data
     return Identity(
-        name=_decode_text(name, "utf-8"),
-        email=_decode_text(email, "utf-8"),
+        name=decode_text(name, "utf-8"),
+        email=decode_text(email, "utf-8"),
         epoch=int(epoch),
         offset=offset.decode("ascii"),
     )
@@ -297,7 +274,7 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitRowIm
             committer_epoch=committer_identity.epoch,
             committer_tz_offset=committer_identity.offset,
             message_encoding=encoding,
-            message_text=_decode_text(message, encoding or "utf-8"),
+            message_text=decode_text(message, encoding or "utf-8"),
             raw_commit=payload,
         ),
         parent_oids=tuple(parent_oids),
@@ -380,7 +357,9 @@ def commits(args: Namespace) -> None:
     db: RelationalDB = RelationalDB(db_path=Path(args.input))
     db.load()
 
-    config: PrimeConfigTable = db.get_prime_config_table()
+    config: PrimeConfigTable | None = db.get_prime_config_table()
+    if config is None:
+        raise ValueError("No prime_config table found")
 
     logger.debug(
         "Importing Git history from {} into {} (object format: {})",
