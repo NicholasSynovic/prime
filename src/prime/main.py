@@ -11,10 +11,9 @@ from pathlib import Path
 from loguru import logger
 
 from prime import get_version
-
-# from prime.backfill import backfill
 from prime.commits import commits
 from prime.init import init
+from prime.trailers import trailers
 
 
 def cli() -> Namespace:
@@ -111,17 +110,25 @@ def cli() -> Namespace:
         help="Path to prime database",
     )
 
-    # backfill subcommand
-    backfill: ArgumentParser = commands.add_parser(
-        name="backfill",
-        help="Backfill commit information from the database",
+    # trailers subcommand
+    trailers: ArgumentParser = commands.add_parser(
+        name="trailers",
+        help="Backfill commit trailers from the database",
     )
-    backfill.add_argument(
+    trailers.add_argument(
         "-i",
         "--input",
         type=Path,
         required=True,
         help="Path to prime database",
+    )
+    trailers.add_argument(
+        "-b",
+        "--batch-size",
+        type=int,
+        required=False,
+        default=5000,
+        help="Number of rows to read from the database at once",
     )
 
     return parser.parse_args()
@@ -152,8 +159,8 @@ def main() -> None:
             init(args=args)
         case "commits":
             commits(args=args)
-        # case "backfill":
-        #     backfill(args=args)
+        case "trailers":
+            trailers(args=args)
         case _:
             print("Not implemented")
 

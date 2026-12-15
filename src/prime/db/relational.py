@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict
 from itertools import chain, islice
 from pathlib import Path
@@ -24,9 +24,15 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.sqlite import Insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.engine import Connection, CursorResult, RowMapping
 
-from prime.db import CommitParentsRow, CommitRow, CommitRowImport, PrimeConfigTable
+from prime.db import (
+    CommitParentsRow,
+    CommitRow,
+    CommitRowImport,
+    PrimeConfigTable,
+    TrailerRow,
+)
 
 
 class RelationalDB:
@@ -207,7 +213,7 @@ class RelationalDB:
             Column("trailer_key", Text, nullable=False),
             Column("trailer_value", Text, nullable=False),
             CheckConstraint(
-                "ordinal >= 1",
+                "ordinal >= 0",
                 name="ck_commit_trailers_positive_ordinal",
             ),
         )
@@ -336,6 +342,60 @@ class RelationalDB:
             autoload_with=self.engine,
         )
 
+    def _iter_commit_pages(
+        self,
+        *,
+        columns: tuple[str, ...] | None,
+        batch_size: int,
+    ) -> Iterator[list[RowMapping]]:
+        """Read bounded pages using the last commit OID as the cursor."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        if columns is not None:
+            if not columns:
+                raise ValueError("columns must contain at least one column name")
+            if len(set(columns)) != len(columns):
+                raise ValueError("columns must not contain duplicate names")
+
+        commits: Table = self._reflect_table(table_name="commits")
+        oid_column: Column[str] = commits.c.commit_oid
+
+        if columns is None:
+            statement = select(commits)
+        else:
+            unknown: list[str] = [name for name in columns if name not in commits.c]
+            if unknown:
+                raise ValueError(f"Unknown commits columns: {', '.join(unknown)}")
+
+            selected: list[Column[object]] = [commits.c[name] for name in columns]
+            if "commit_oid" not in columns:
+                # Fetch the paging key internally without returning it to callers.
+                statement = select(*selected, oid_column)
+            else:
+                statement = select(*selected)
+
+        ordered = statement.order_by(oid_column).limit(batch_size)
+        last_oid: str | None = None
+        conn: Connection
+
+        while True:
+            query = (
+                ordered if last_oid is None else ordered.where(oid_column > last_oid)
+            )
+
+            with self.engine.connect() as conn:
+                page: list[RowMapping] = list(conn.execute(query).mappings().all())
+
+            if not page:
+                return
+
+            last_oid = page[-1]["commit_oid"]
+            yield page
+
+            if len(page) < batch_size:
+                return
+
     def create_tables(self) -> None:
         """Register the Prime schema and create any missing tables.
 
@@ -391,6 +451,33 @@ class RelationalDB:
 
         logger.debug("Loaded prime configuration from {}", self.db_path)
         return config
+
+    def get_commits_table_columns(
+        self,
+        columns: list[str],
+        *,
+        batch_size: int = 5_000,
+    ) -> Iterator[list[dict[str, object]]]:
+        """Yield selected commit columns in ascending commit OID order.
+
+        Each result dictionary contains only the requested columns, in
+        the order supplied.
+
+        :param columns: Nonempty list of distinct commit column names.
+        :param batch_size: Maximum number of commits per batch.
+        :returns: An iterator over nonempty batches of projected rows.
+        :raises ValueError: If ``batch_size`` is less than one or the
+            column list is empty or contains duplicate or unknown names.
+        """
+        requested: tuple[str, ...] = tuple(columns)
+        for page in self._iter_commit_pages(
+            columns=requested,
+            batch_size=batch_size,
+        ):
+            batch: list[dict[str, object]] = [
+                {name: row[name] for name in requested} for row in page
+            ]
+            yield batch
 
     def write_prime_config_table(self, data: PrimeConfigTable) -> None:
         """Insert a configuration row into the ``prime_config`` table.
@@ -505,6 +592,53 @@ class RelationalDB:
                 batch_rows,
                 processed_rows,
             )
+
+    def replace_commit_trailers(
+        self,
+        *,
+        commit_oids: Sequence[str],
+        parser_profile: str,
+        rows: Sequence[TrailerRow],
+    ) -> None:
+        """Replace one parser profile's trailers for a batch of commits.
+
+        Delete old rows for the supplied commits even if there are no
+        replacement rows. Delete and insert in one transaction, leaving
+        other parser profiles unchanged.
+
+        :param commit_oids: Commit OIDs whose trailer rows may be replaced.
+        :param parser_profile: Parser profile to replace.
+        :param rows: Replacement trailer rows for the batch.
+        :raises ValueError: If a replacement row belongs to a commit
+            outside the batch or uses a different parser profile.
+        """
+        allowed_oids: set[str] = set(commit_oids)
+        row: TrailerRow
+
+        for row in rows:
+            if row.commit_oid not in allowed_oids:
+                raise ValueError(
+                    f"Trailer row is outside the commit batch: {row.commit_oid!r}"
+                )
+            if row.parser_profile != parser_profile:
+                raise ValueError("Trailer row does not match the parser profile")
+
+        if not commit_oids:
+            return
+
+        table: Table = self._reflect_table(table_name="commit_trailers")
+        values: list[dict[str, object]] = [asdict(row) for row in rows]
+        conn: Connection
+
+        with self.engine.begin() as conn:
+            conn.execute(
+                table.delete().where(
+                    table.c.commit_oid.in_(commit_oids),
+                    table.c.parser_profile == parser_profile,
+                )
+            )
+            if values:
+                conn.execute(table.insert(), values)
 
     @staticmethod
     def _insert_or_verify_commit(

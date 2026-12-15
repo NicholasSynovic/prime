@@ -1,113 +1,94 @@
-import os
+_TRAILER_PROFILE: str = "prime-strict-colon-text-v1"
+
 from argparse import Namespace
-from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
 
-from git import Git
-from git.exc import GitCommandError
 from loguru import logger
-from sqlalchemy import MetaData, Table, delete
 
+from prime.db import TrailerRow
 from prime.db.relational import RelationalDB
-from prime.utils import decode_text
+from prime.utils import parse_commit_trailers
 
 
-def backfill(args: Namespace) -> None:
-    """Populate commit trailers without opening the source repository.
+def trailers(args: Namespace) -> None:
+    """Backfill strict trailer rows from stored commit messages.
 
-    :param args: Parsed arguments with ``input`` pointing to the Prime
-        database and an optional ``batch_size`` (default: 5000).
+    Replace rows for the text parser profile in atomic batches, including
+    clearing stale rows when a commit now yields no trailers. Leave other
+    parser profiles unchanged. If a batch fails, earlier committed batches
+    remain in the database.
+
+    :param args: Command arguments with the database path in ``args.input``.
+    :raises FileNotFoundError: If the input database file does not exist.
+    :raises TypeError: If a selected commit OID or message is not a string.
     """
-    db = RelationalDB(db_path=Path(args.input))
-    batch_size = getattr(args, "batch_size", 5_000)
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1")
-    if not db.db_path.is_file():
-        raise FileNotFoundError(f"Database file not found: {db.db_path}")
+    db: RelationalDB = RelationalDB(db_path=args.input)
+    db.load()
 
-    with db.engine.connect() as conn:
-        trailers = Table("commit_trailers", MetaData(), autoload_with=conn)
+    processed: int = 0
+    total: int = 0
 
-    processed = total = 0
-    with TemporaryDirectory(prefix="prime-trailers-") as directory:
-        git = Git(directory)
-        # GitPython merges this mapping with the inherited environment.
-        # Point Git explicitly at a nonexistent repository and disable config.
-        env = {
-            "GIT_DIR": str(Path(directory) / "no-repository"),
-            "GIT_COMMON_DIR": str(Path(directory) / "no-repository"),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_COUNT": "0",
-            "GIT_CONFIG_PARAMETERS": "",
-            "LC_ALL": "C",
-        }
-        version = git.version(env=env)
-        profile = f"prime-trailers-v1 | {version} | parse,no-divider | declared-or-utf8"
-        for batch in db.get_commits(batch_size=batch_size):
-            rows = []
-            for commit in batch:
-                if commit.raw_commit is None:
-                    raise ValueError(f"{commit.commit_oid}: missing raw commit payload")
-                _, separator, message = commit.raw_commit.partition(b"\n\n")
-                if not separator:
-                    raise ValueError(
-                        f"{commit.commit_oid}: missing commit message separator"
-                    )
-                try:
-                    with TemporaryFile(mode="w+b") as stream:
-                        stream.write(message)
-                        stream.seek(0)
-                        output = git.execute(
-                            [
-                                Git.GIT_PYTHON_GIT_EXECUTABLE,
-                                "-c",
-                                "trailer.separators=:",
-                                "interpret-trailers",
-                                "--parse",
-                                "--no-divider",
-                            ],
-                            istream=stream,
-                            stdout_as_string=False,
-                            env=env,
-                        )
-                except GitCommandError as exc:
-                    raise RuntimeError(
-                        f"{commit.commit_oid}: trailer parser failed"
-                    ) from exc
-                lines = output.removesuffix(b"\n").split(b"\n") if output else []
-                for ordinal, line in enumerate(lines, 1):
-                    key, delimiter, value = line.partition(b":")
-                    if not delimiter or not key:
-                        raise ValueError(f"{commit.commit_oid}: invalid trailer output")
-                    rows.append(
-                        {
-                            "commit_oid": commit.commit_oid,
-                            "parser_profile": profile,
-                            "ordinal": ordinal,
-                            "trailer_key": decode_text(key, commit.message_encoding),
-                            "trailer_value": decode_text(
-                                value.removeprefix(b" "), commit.message_encoding
-                            ),
-                        }
-                    )
+    logger.debug("Extracting commit trailers with profile {}", _TRAILER_PROFILE)
 
-            with db.engine.begin() as conn:
-                for commit in batch:
-                    conn.execute(
-                        delete(trailers).where(
-                            trailers.c.commit_oid == commit.commit_oid,
-                            trailers.c.parser_profile == profile,
-                        )
+    batch: list[dict[str, object]]
+    commit: dict[str, object]
+    ordinal: int
+    key: str
+    value: str
+
+    # Create batches of commit object IDs and messages from the database
+    for batch in db.get_commits_table_columns(
+        ["commit_oid", "message_text"],
+        batch_size=args.batch_size,
+    ):
+        # Lists for the current iteration
+        commit_oids: list[str] = []
+        rows: list[TrailerRow] = []
+
+        # For each commit OID and message in the batch, parse out the specifc
+        for commit in batch:
+            oid: object = commit["commit_oid"]
+            message: object = commit["message_text"]
+
+            # Test to make sure OID and message are strings
+            if not isinstance(oid, str):
+                raise TypeError("Expected a text commit_oid")
+            if not isinstance(message, str):
+                raise TypeError(f"{oid}: expected a text message_text")
+
+            # Append OID to the current iterations list
+            commit_oids.append(oid)
+
+            # For each identified trailer, create a TrailerRow object for it and
+            # append the object to the rows
+            for ordinal, (key, value) in enumerate(
+                parse_commit_trailers(message),
+            ):
+                rows.append(
+                    TrailerRow(
+                        commit_oid=oid,
+                        parser_profile=_TRAILER_PROFILE,
+                        ordinal=ordinal,
+                        trailer_key=key,
+                        trailer_value=value,
                     )
-                if rows:
-                    conn.execute(trailers.insert(), rows)
-            processed += len(batch)
-            total += len(rows)
-            logger.debug(
-                "Backfilled {} trailers from {} commits", len(rows), len(batch)
-            )
+                )
+
+        # Write this iterations rows to the database
+        db.replace_commit_trailers(
+            commit_oids=commit_oids,
+            parser_profile=_TRAILER_PROFILE,
+            rows=rows,
+        )
+
+        # Count the number of current iteration and total trailers processed
+        processed += len(batch)
+        total += len(rows)
+
+        logger.debug("Backfilled {} trailers from {} commits", len(rows), len(batch))
 
     logger.info(
-        "Backfilled {} trailers from {} commits in {}", total, processed, db.db_path
+        "Backfilled {} trailers from {} commits in {}",
+        total,
+        processed,
+        db.db_path,
     )

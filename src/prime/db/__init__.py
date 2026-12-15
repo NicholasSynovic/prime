@@ -157,3 +157,12 @@ class CommitParentsRow:
     commit_oid: str
     parent_index: int
     parent_commit_oid: str
+
+
+@dataclass
+class TrailerRow:
+    commit_oid: str
+    parser_profile: str
+    ordinal: int
+    trailer_key: str
+    trailer_value: str
