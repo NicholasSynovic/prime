@@ -66,7 +66,7 @@ class RelationalDB:
         """Register the ``prime_config`` table in the schema metadata.
 
         The primary key and its check constraint permit at most one row, with
-        ``id = 1``. The table accepts ``sha1`` and ``sha256`` as object formats
+        ``id = 0``. The table accepts ``sha1`` and ``sha256`` as object formats
         and defaults ``enable_optimizations`` to false when omitted on insert.
 
         This method defines the table without creating it in the database.
@@ -85,7 +85,7 @@ class RelationalDB:
             Column("object_format", Text, nullable=False),
             Column("gitpython_version", Text, nullable=False),
             Column("prime_version", Text, nullable=False),
-            CheckConstraint("id = 1", name="ck_prime_config_singleton"),
+            CheckConstraint("id = 0", name="ck_prime_config_singleton"),
             CheckConstraint(
                 "object_format IN ('sha1', 'sha256')",
                 name="ck_prime_config_object_format",

@@ -11,7 +11,8 @@ from pathlib import Path
 from git import InvalidGitRepositoryError, Repo
 from loguru import logger
 
-from prime.db import DB, PrimeConfigTable
+from prime.db import PrimeConfigTable
+from prime.db.relational import RelationalDB
 
 
 def check_if_git_repo(repo_path: Path) -> Repo:
@@ -151,7 +152,7 @@ def init(args: Namespace) -> None:
     if check_prime_db(db_path=args.output):
         raise FileExistsError(f"{args.output} already exists")
 
-    db: DB = DB(db_path=args.output)
+    db: RelationalDB = RelationalDB(db_path=args.output)
     logger.debug("Creating Prime database tables at {}", db.db_path)
     db.create_tables()
 
@@ -175,6 +176,6 @@ def init(args: Namespace) -> None:
         enable_optimizations=optimizations_detected,
         object_format=object_format,
     )
-    db.write_prime_config(data=pct_data)
+    db.write_prime_config_table(data=pct_data)
 
     logger.info("Initialized Prime database at {}", db.db_path)

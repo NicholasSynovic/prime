@@ -11,8 +11,9 @@ from pathlib import Path
 from loguru import logger
 
 from prime import get_version
-from prime.backfill import backfill
-from prime.commits import commits
+
+# from prime.backfill import backfill
+# from prime.commits import commits
 from prime.init import init
 
 
@@ -149,10 +150,10 @@ def main() -> None:
     match args.command:
         case "init":
             init(args=args)
-        case "commits":
-            commits(args=args)
-        case "backfill":
-            backfill(args=args)
+        # case "commits":
+        #     commits(args=args)
+        # case "backfill":
+        #     backfill(args=args)
         case _:
             print("Not implemented")
 
