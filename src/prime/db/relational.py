@@ -375,7 +375,7 @@ class RelationalDB:
             raise FileNotFoundError(f"Database file not found: {self.db_path}")
         self.create_tables()
 
-    def get_prime_config_table(self) -> PrimeConfigTable | None:
+    def get_prime_config_table(self) -> PrimeConfigTable:
         """Read the saved prime configuration.
 
         :returns: The saved configuration, or ``None`` if no row exists.

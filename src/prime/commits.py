@@ -17,7 +17,8 @@ from pathlib import Path
 from git import Repo
 from loguru import logger
 
-from prime.db import DB, CommitImport, CommitRow
+from prime.db import CommitRow, CommitRowImport, PrimeConfigTable
+from prime.db.relational import RelationalDB
 
 _OID_LENGTHS = {"sha1": 40, "sha256": 64}
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -178,7 +179,7 @@ def _parse_identity(
     )
 
 
-def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImport:
+def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitRowImport:
     r"""Verify a commit's object ID and extract its metadata and direct parents.
 
     Preserve the original payload and the author and committer timezone
@@ -283,7 +284,7 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImpor
 
     encoding = fields[b"encoding"].decode("ascii") if b"encoding" in fields else None
 
-    return CommitImport(
+    return CommitRowImport(
         row=CommitRow(
             commit_oid=oid,
             tree_oid=tree_oid,
@@ -303,7 +304,7 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitImpor
     )
 
 
-def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
+def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitRowImport]:
     """Yield validated commit records from Git's ``rev-list --all`` walk.
 
     Disable replacement objects during traversal and object reads. Load
@@ -327,8 +328,17 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
         logger.debug("Git revision walk found {} commit IDs", len(commit_oids))
 
         for requested_oid in commit_oids:
+            oid: str | bytes
+            object_type: str
+            size: int
+            payload: bytes
             oid, object_type, size, payload = repo.git.get_object_data(requested_oid)
-            returned_oid = oid.decode("ascii")
+
+            returned_oid: str
+            if isinstance(oid, bytes):
+                returned_oid = oid.decode("ascii")
+            else:
+                returned_oid = oid
 
             if returned_oid != requested_oid:
                 raise ValueError(f"{requested_oid}: Git returned object {returned_oid}")
@@ -339,7 +349,11 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitImport]:
             if len(payload) != size:
                 raise ValueError(f"{requested_oid}: incomplete commit payload")
 
-            yield parse_commit(returned_oid, payload, object_format=object_format)
+            yield parse_commit(
+                returned_oid,
+                payload,
+                object_format=object_format,
+            )
 
 
 def commits(args: Namespace) -> None:
@@ -363,9 +377,10 @@ def commits(args: Namespace) -> None:
         unsupported or differs from the saved value, or a commit fails
         validation.
     """
-    db = DB(db_path=Path(args.input))
-    db.create_tables()
-    config = db.get_prime_config()
+    db: RelationalDB = RelationalDB(db_path=Path(args.input))
+    db.load()
+
+    config: PrimeConfigTable = db.get_prime_config_table()
 
     logger.debug(
         "Importing Git history from {} into {} (object format: {})",
@@ -375,8 +390,10 @@ def commits(args: Namespace) -> None:
     )
 
     with config.get_repo() as repo:
-        processed = db.write_commits(
-            iter_commits(repo, object_format=config.object_format)
+        commits: Iterator[CommitRowImport] = iter_commits(
+            repo,
+            object_format=config.object_format,
         )
+        processed = db.write_commits(rows=commits)
 
     logger.info("Processed {} commits in {}", processed, db.db_path)
