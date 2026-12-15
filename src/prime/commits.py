@@ -58,7 +58,7 @@ class Identity:
             raise ValueError(f"Invalid Git timezone offset: {self.offset!r}")
 
         # Set the sign based on the offset value
-        sign = -1 if self.offset[0] == "-" else 1
+        sign: int = -1 if self.offset[0] == "-" else 1
 
         # Create the timezone object
         tz: timezone = timezone(timedelta(minutes=sign * (hours * 60 + minutes)))
