@@ -13,6 +13,10 @@ from loguru import logger
 from prime import get_version
 from prime.commits import commits
 from prime.init import init
+from prime.mailmap import mailmap
+from prime.notes import notes
+from prime.reflogs import reflogs
+from prime.refs import refs
 from prime.trailers import trailers
 
 
@@ -37,10 +41,10 @@ def cli() -> Namespace:
     >>> from pathlib import Path
     >>> from unittest.mock import patch
     >>> from prime.main import cli
-    >>> with patch.object(sys, "argv", ["prime", "commit", "-i", "prime.db"]):
+    >>> with patch.object(sys, "argv", ["prime", "commits", "-i", "prime.db"]):
     ...     args = cli()
     >>> args.command, args.input == Path("prime.db")
-    ('commit', True)
+    ('commits', True)
     >>> args.log_level
     'INFO'
     """
@@ -97,7 +101,7 @@ def cli() -> Namespace:
         help="Enable git optimizations for the repository",
     )
 
-    # commit subcommand
+    # commits subcommand
     commits: ArgumentParser = commands.add_parser(
         name="commits",
         help="Extract commit information from a repository",
@@ -131,6 +135,62 @@ def cli() -> Namespace:
         help="Number of rows to read from the database at once",
     )
 
+    # refs subcommand
+    refs: ArgumentParser = commands.add_parser(
+        name="refs",
+        help="Import git refs into the database",
+    )
+    refs.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to prime database",
+    )
+
+    # notes subcommand
+    notes_parser: ArgumentParser = commands.add_parser(
+        name="notes",
+        help="Import Git notes from a captured refs snapshot",
+    )
+    notes_parser.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to the Prime database",
+    )
+    notes_parser.add_argument(
+        "--snapshot-id",
+        type=int,
+        required=True,
+        help="ID of the existing refs snapshot whose notes refs to import",
+    )
+
+    reflogs_parser = commands.add_parser(
+        name="reflogs",
+        help="Capture local Git reflog entries in the database",
+    )
+    reflogs_parser.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to prime database",
+    )
+
+    mailmap_parser = commands.add_parser(
+        name="mailmap",
+        help="Capture email mappings from the worktree's .mailmap",
+    )
+    mailmap_parser.add_argument(
+        "-i",
+        "--input",
+        type=Path,
+        required=True,
+        help="Path to prime database",
+    )
+
     return parser.parse_args()
 
 
@@ -161,6 +221,14 @@ def main() -> None:
             commits(args=args)
         case "trailers":
             trailers(args=args)
+        case "refs":
+            refs(args=args)
+        case "notes":
+            notes(args=args)
+        case "reflogs":
+            reflogs(args=args)
+        case "mailmap":
+            mailmap(args=args)
         case _:
             print("Not implemented")
 

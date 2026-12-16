@@ -27,12 +27,18 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, RowMapping
 
 from prime.db import (
+    CommitNoteRow,
     CommitParentsRow,
     CommitRow,
     CommitRowImport,
+    MailmapRuleRow,
     PrimeConfigTable,
+    ReflogRow,
+    RefRow,
     TrailerRow,
 )
+
+_CAPTURE_SCOPE = "configured-context:refs+HEAD"
 
 
 class RelationalDB:
@@ -334,6 +340,24 @@ class RelationalDB:
             ),
         )
         Index("ix_reflog_entries_new_commit_oid", reflogs.c.new_commit_oid)
+
+        Table(
+            "mailmap_rules",
+            self.metadata,
+            Column(
+                "snapshot_id",
+                Integer,
+                ForeignKey("capture_snapshots.snapshot_id"),
+                primary_key=True,
+            ),
+            Column("rule_ordinal", Integer, primary_key=True),
+            Column("match_email", Text, nullable=False),
+            Column("canonical_email", Text, nullable=False),
+            CheckConstraint(
+                "rule_ordinal >= 0",
+                name="ck_mailmap_rules_nonnegative_ordinal",
+            ),
+        )
 
     def _reflect_table(self, table_name: str) -> Table:
         return Table(
@@ -722,3 +746,236 @@ class RelationalDB:
         )
         if stored != expected:
             raise RuntimeError(f"{oid}: stored parent edges differ")
+
+    def write_ref_snapshot(
+        self,
+        *,
+        rows: Sequence[RefRow],
+        captured_at_epoch: int,
+        source: str,
+        git_version: str,
+        batch_size: int = 500,
+    ) -> int:
+        """Write one snapshot and its refs atomically; resolve imported commits."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        batch_size = min(batch_size, 500)
+
+        snapshots = self.metadata.tables["capture_snapshots"]
+        refs_table = self.metadata.tables["refs"]
+        commit_oid = self.metadata.tables["commits"].c.commit_oid
+
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                snapshots.insert().values(
+                    captured_at_epoch=captured_at_epoch,
+                    source=source,
+                    git_version=git_version,
+                    capture_scope=_CAPTURE_SCOPE,
+                )
+            )
+            snapshot_id = int(result.inserted_primary_key[0])
+
+            for start in range(0, len(rows), batch_size):
+                batch = rows[start : start + batch_size]
+                candidates = [
+                    row.peeled_object_oid or row.target_object_oid for row in batch
+                ]
+                oids = {oid for oid in candidates if oid is not None}
+                imported = (
+                    set(
+                        conn.execute(
+                            select(commit_oid).where(commit_oid.in_(oids))
+                        ).scalars()
+                    )
+                    if oids
+                    else set()
+                )
+                conn.execute(
+                    refs_table.insert(),
+                    [
+                        {
+                            **asdict(row),
+                            "snapshot_id": snapshot_id,
+                            "peeled_commit_oid": oid if oid in imported else None,
+                        }
+                        for row, oid in zip(batch, candidates, strict=True)
+                    ],
+                )
+
+        return snapshot_id
+
+    def get_notes_ref_tips(self, *, snapshot_id: int) -> dict[str, str]:
+        """Return the shared notes refs and their recorded tips."""
+        snapshots = self.metadata.tables["capture_snapshots"]
+        refs = self.metadata.tables["refs"]
+
+        with self.engine.connect() as conn:
+            snapshot = conn.execute(
+                select(snapshots.c.source, snapshots.c.capture_scope).where(
+                    snapshots.c.snapshot_id == snapshot_id
+                )
+            ).one_or_none()
+            if snapshot is None:
+                raise LookupError(f"Unknown capture snapshot {snapshot_id}")
+            if not snapshot.capture_scope.startswith("configured-context:refs+HEAD"):
+                raise ValueError(f"Snapshot {snapshot_id} is not a refs capture")
+
+            configured_source = conn.execute(
+                select(self.metadata.tables["prime_config"].c.repo_path)
+            ).scalar_one()
+            if snapshot.source != configured_source:
+                raise ValueError(
+                    f"Snapshot {snapshot_id} was not captured from the configured repository"
+                )
+
+            captured = conn.execute(
+                select(refs.c.ref_name, refs.c.target_object_oid).where(
+                    refs.c.snapshot_id == snapshot_id,
+                    refs.c.ref_context == "shared",
+                    refs.c.ref_name.like("refs/notes/%"),
+                )
+            ).all()
+
+        tips: dict[str, str] = {}
+        for name, tip in captured:
+            if tip is None:
+                raise ValueError(f"Snapshot {snapshot_id}: {name} has no captured tip")
+            tips[name] = tip
+        return tips
+
+    def replace_commit_notes(
+        self,
+        *,
+        snapshot_id: int,
+        rows: Sequence[CommitNoteRow],
+    ) -> None:
+        """Replace one snapshot's notes and resolve imported commits."""
+        tips = self.get_notes_ref_tips(snapshot_id=snapshot_id)
+        for row in rows:
+            if tips.get(row.notes_ref) != row.notes_ref_tip_oid:
+                raise ValueError(
+                    f"{row.notes_ref}: note tip does not match snapshot {snapshot_id}"
+                )
+
+        table = self.metadata.tables["commit_notes"]
+        commit_oid = self.metadata.tables["commits"].c.commit_oid
+
+        with self.engine.begin() as conn:
+            conn.execute(table.delete().where(table.c.snapshot_id == snapshot_id))
+
+            for start in range(0, len(rows), 500):
+                batch = rows[start : start + 500]
+                candidates = {row.annotated_object_oid for row in batch}
+                imported = set(
+                    conn.execute(
+                        select(commit_oid).where(commit_oid.in_(candidates))
+                    ).scalars()
+                )
+                conn.execute(
+                    table.insert(),
+                    [
+                        {
+                            **asdict(row),
+                            "snapshot_id": snapshot_id,
+                            "commit_oid": (
+                                row.annotated_object_oid
+                                if row.annotated_object_oid in imported
+                                else None
+                            ),
+                        }
+                        for row in batch
+                    ],
+                )
+
+    def write_reflog_snapshot(
+        self,
+        *,
+        rows: Sequence[ReflogRow],
+        captured_at_epoch: int,
+        source: str,
+        git_version: str,
+        capture_scope: str,
+    ) -> int:
+        """Insert a reflog snapshot and its entries in one transaction."""
+        snapshots = self.metadata.tables["capture_snapshots"]
+        entries = self.metadata.tables["reflog_entries"]
+        commit_oid = self.metadata.tables["commits"].c.commit_oid
+
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                snapshots.insert().values(
+                    captured_at_epoch=captured_at_epoch,
+                    source=source,
+                    git_version=git_version,
+                    capture_scope=capture_scope,
+                )
+            )
+            snapshot_id = int(result.inserted_primary_key[0])
+
+            for start in range(0, len(rows), 500):
+                batch = rows[start : start + 500]
+                candidates = {
+                    row.new_object_oid
+                    for row in batch
+                    if row.new_object_oid is not None
+                }
+                imported = (
+                    set(
+                        conn.execute(
+                            select(commit_oid).where(commit_oid.in_(candidates))
+                        ).scalars()
+                    )
+                    if candidates
+                    else set()
+                )
+
+                conn.execute(
+                    entries.insert(),
+                    [
+                        {
+                            **asdict(row),
+                            "snapshot_id": snapshot_id,
+                            "new_commit_oid": (
+                                row.new_object_oid
+                                if row.new_object_oid in imported
+                                else None
+                            ),
+                        }
+                        for row in batch
+                    ],
+                )
+
+        return snapshot_id
+
+    def write_mailmap_snapshot(
+        self,
+        *,
+        rows: Sequence[MailmapRuleRow],
+        captured_at_epoch: int,
+        source: str,
+        git_version: str,
+        capture_scope: str,
+    ) -> int:
+        """Insert a mailmap snapshot and its projected rules atomically."""
+        snapshots = self.metadata.tables["capture_snapshots"]
+        rules = self.metadata.tables["mailmap_rules"]
+
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                snapshots.insert().values(
+                    captured_at_epoch=captured_at_epoch,
+                    source=source,
+                    git_version=git_version,
+                    capture_scope=capture_scope,
+                )
+            )
+            snapshot_id = int(result.inserted_primary_key[0])
+
+            if rows:
+                conn.execute(
+                    rules.insert(),
+                    [{"snapshot_id": snapshot_id, **asdict(row)} for row in rows],
+                )
+
+        return snapshot_id

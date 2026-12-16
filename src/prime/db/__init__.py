@@ -166,3 +166,43 @@ class TrailerRow:
     ordinal: int
     trailer_key: str
     trailer_value: str
+
+
+@dataclass(frozen=True)
+class RefRow:
+    ref_context: str
+    ref_name: str
+    target_object_oid: str | None
+    symbolic_target: str | None
+    peeled_object_oid: str | None
+
+
+@dataclass(frozen=True)
+class CommitNoteRow:
+    notes_ref: str
+    annotated_object_oid: str
+    notes_ref_tip_oid: str
+    note_blob_oid: str
+    note_content: bytes
+
+
+@dataclass(frozen=True)
+class ReflogRow:
+    ref_context: str
+    ref_name: str
+    ordinal: int
+    old_object_oid: str | None
+    new_object_oid: str | None
+    actor_name: str | None
+    actor_email: str | None
+    event_epoch: int | None
+    event_tz_offset: str | None
+    message: str | None
+    raw_entry: bytes
+
+
+@dataclass(frozen=True)
+class MailmapRuleRow:
+    rule_ordinal: int
+    match_email: str
+    canonical_email: str
