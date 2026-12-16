@@ -218,31 +218,31 @@ class RelationalDB:
             ),
         )
 
-        signatures: Table = Table(
-            "signature_checks",
-            self.metadata,
-            Column("check_id", Integer, primary_key=True),
-            Column(
-                "commit_oid",
-                Text,
-                ForeignKey("commits.commit_oid"),
-                nullable=False,
-            ),
-            Column("checked_at_epoch", Integer, nullable=False),
-            Column("verifier_context", Text, nullable=False),
-            Column("status", Text, nullable=False),
-            Column("trust_level", Text),
-            Column("signer_name", Text),
-            Column("key_id", Text),
-            Column("fingerprint", Text),
-            Column("primary_fingerprint", Text),
-            Column("verification_output", LargeBinary),
-            CheckConstraint(
-                "status IN ('G', 'B', 'U', 'X', 'Y', 'R', 'E', 'N')",
-                name="ck_signature_checks_status",
-            ),
-        )
-        Index("ix_signature_checks_commit_oid", signatures.c.commit_oid)
+        # signatures: Table = Table(
+        #     "signature_checks",
+        #     self.metadata,
+        #     Column("check_id", Integer, primary_key=True),
+        #     Column(
+        #         "commit_oid",
+        #         Text,
+        #         ForeignKey("commits.commit_oid"),
+        #         nullable=False,
+        #     ),
+        #     Column("checked_at_epoch", Integer, nullable=False),
+        #     Column("verifier_context", Text, nullable=False),
+        #     Column("status", Text, nullable=False),
+        #     Column("trust_level", Text),
+        #     Column("signer_name", Text),
+        #     Column("key_id", Text),
+        #     Column("fingerprint", Text),
+        #     Column("primary_fingerprint", Text),
+        #     Column("verification_output", LargeBinary),
+        #     CheckConstraint(
+        #         "status IN ('G', 'B', 'U', 'X', 'Y', 'R', 'E', 'N')",
+        #         name="ck_signature_checks_status",
+        #     ),
+        # )
+        # Index("ix_signature_checks_commit_oid", signatures.c.commit_oid)
 
         _: Table = Table(
             "capture_snapshots",
