@@ -206,3 +206,21 @@ class MailmapRuleRow:
     rule_ordinal: int
     match_email: str
     canonical_email: str
+
+
+@dataclass(frozen=True)
+class DiffPlan:
+    commit_oid: str
+    tree_oid: str
+    parent_index: int | None
+    parent_oid: str | None
+    parent_tree_oid: str | None
+
+
+@dataclass(frozen=True)
+class CommitDiffRow:
+    commit_oid: str
+    parent_index: int | None
+    baseline_kind: str
+    diff_profile: str
+    status: str

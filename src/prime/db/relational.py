@@ -27,10 +27,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, RowMapping
 
 from prime.db import (
+    CommitDiffRow,
     CommitNoteRow,
     CommitParentsRow,
     CommitRow,
     CommitRowImport,
+    DiffPlan,
     MailmapRuleRow,
     PrimeConfigTable,
     ReflogRow,
@@ -979,3 +981,80 @@ class RelationalDB:
                 )
 
         return snapshot_id
+
+    def iter_diff_plan_pages(self) -> Iterator[list[DiffPlan]]:
+        """Plan comparisons from imported commits and ordered parent edges."""
+        commits = self.metadata.tables["commits"]
+        edges = self.metadata.tables["commit_parents"]
+        parent = commits.alias("parent")
+        for page in self._iter_commit_pages(
+            columns=("commit_oid", "tree_oid", "raw_commit"), batch_size=500
+        ):
+            grouped = {row["commit_oid"]: [] for row in page}
+            statement = (
+                select(
+                    edges.c.commit_oid,
+                    edges.c.parent_index,
+                    edges.c.parent_commit_oid,
+                    parent.c.tree_oid,
+                )
+                .select_from(
+                    edges.outerjoin(
+                        parent, edges.c.parent_commit_oid == parent.c.commit_oid
+                    )
+                )
+                .where(edges.c.commit_oid.in_(list(grouped)))
+                .order_by(edges.c.commit_oid, edges.c.parent_index)
+            )
+            with self.engine.connect() as conn:
+                for oid, index, parent_oid, parent_tree in conn.execute(statement):
+                    grouped[oid].append((index, parent_oid, parent_tree))
+
+            plans = []
+            for row in page:
+                oid, tree = row["commit_oid"], row["tree_oid"]
+                header, separator, _ = row["raw_commit"].partition(b"\n\n")
+                if not separator:
+                    raise ValueError(f"{oid}: malformed stored commit header")
+                expected = [
+                    line[7:].decode("ascii")
+                    for line in header.split(b"\n")
+                    if line.startswith(b"parent ")
+                ]
+                actual = grouped[oid]
+                if [(i, p) for i, p, _ in actual] != list(enumerate(expected, 1)):
+                    raise ValueError(
+                        f"{oid}: stored parent edges do not match raw_commit"
+                    )
+                if actual:
+                    plans.extend(DiffPlan(oid, tree, i, p, t) for i, p, t in actual)
+                else:
+                    plans.append(DiffPlan(oid, tree, None, None, None))
+            yield plans
+
+    def write_commit_diffs(self, *, rows: Sequence[CommitDiffRow]) -> None:
+        """Insert or refresh outcomes, preserving existing diff IDs."""
+        table = self.metadata.tables["commit_diffs"]
+        with self.engine.begin() as conn:
+            for root in (False, True):
+                values = [
+                    asdict(row) for row in rows if (row.parent_index is None) == root
+                ]
+                if not values:
+                    continue
+                keys = [table.c.commit_oid]
+                if not root:
+                    keys.append(table.c.parent_index)
+                keys.append(table.c.diff_profile)
+                predicate = (
+                    table.c.parent_index.is_(None)
+                    if root
+                    else table.c.parent_index.is_not(None)
+                )
+                statement = sqlite_insert(table)
+                statement = statement.on_conflict_do_update(
+                    index_elements=keys,
+                    index_where=predicate,
+                    set_={"status": statement.excluded.status},
+                )
+                conn.execute(statement, values)

@@ -12,6 +12,7 @@ from loguru import logger
 
 from prime import get_version
 from prime.commits import commits
+from prime.diffs import diffs
 from prime.init import init
 from prime.mailmap import mailmap
 from prime.notes import notes
@@ -191,6 +192,13 @@ def cli() -> Namespace:
         help="Path to prime database",
     )
 
+    diffs_parser = commands.add_parser(
+        name="diffs", help="Populate commit comparison results"
+    )
+    diffs_parser.add_argument(
+        "-i", "--input", type=Path, required=True, help="Path to Prime database"
+    )
+
     return parser.parse_args()
 
 
@@ -229,6 +237,8 @@ def main() -> None:
             reflogs(args=args)
         case "mailmap":
             mailmap(args=args)
+        case "diffs":
+            diffs(args=args)
         case _:
             print("Not implemented")
 
