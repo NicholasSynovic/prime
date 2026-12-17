@@ -1,14 +1,19 @@
-"""Import Git commit metadata and ordered parent IDs into a Prime database.
+"""Import Git commit metadata and ordered parent IDs into a PRIME database.
 
-Use :py:func:`~prime.commit.parse_commit` to inspect a raw commit payload
-without opening a repository, or :py:func:`~prime.commit.iter_commits` to
-read commits from an open repository. The :py:func:`~prime.commit.commit`
-command writes the records to the database selected by the caller.
+Use :py:func:`~prime.commit.parse_commit` to verify and parse a raw commit
+payload without opening a repository. Use :py:func:`~prime.commit.iter_commits`
+to read commit records from an open repository.
+
+The :py:func:`~prime.commit.commits` command reads the object IDs (OIDs)
+already stored in the selected database and skips them before reading Git
+object payloads. An empty commits table excludes nothing from the revision
+walk.
 """
 
 import re
 from argparse import Namespace
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import new as new_hash
@@ -27,6 +32,17 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 
 @dataclass
 class Identity:
+    """Represent the author or committer recorded in a Git commit.
+
+    The offset token is preserved as parsed. Access :attr:`recorded_at` to
+    validate the token and convert the epoch to a timezone-aware datetime.
+
+    :param name: Recorded author or committer name.
+    :param email: Recorded author or committer email address.
+    :param epoch: Recorded Unix timestamp in seconds.
+    :param offset: Original timezone offset token, such as ``-0330``.
+    """
+
     name: str
     email: str
     epoch: int
@@ -36,11 +52,15 @@ class Identity:
     def recorded_at(self) -> datetime:
         """Return the recorded instant in the identity's fixed UTC offset.
 
-        Preserve the original offset token in ``offset``. In the returned
-        datetime, ``-0000`` and ``+0000`` both represent zero offset.
+        Both ``-0000`` and ``+0000`` produce a zero UTC offset. The original
+        :attr:`offset` token is not modified.
 
-        :returns: The timezone-aware datetime for the recorded epoch.
-        :raises ValueError: If the offset is not a valid ``±HHMM`` token.
+        :returns: A timezone-aware datetime representing :attr:`epoch`.
+        :raises ValueError: If :attr:`offset` is not a ``±HHMM`` token with
+            hours from 00 to 23 and minutes from 00 to 59.
+        :raises OverflowError: If the timestamp is outside the supported
+            conversion range.
+        :raises OSError: If the platform cannot convert the timestamp.
 
         >>> from prime.commit import Identity
         >>> identity = Identity("Example Author", "author@example.com", 0, "-0330")
@@ -113,10 +133,10 @@ def _parse_identity(
         epoch timestamp, and timezone offset token.
     :param oid: Commit object ID to include in error messages.
     :param field: Header name to include in error messages.
-    :returns: The name, email, epoch timestamp in seconds, and original
-        timezone offset token, in that order.
-    :raises ValueError: If the identity cannot be split as expected, the
-        timestamp cannot be parsed as an integer, or the offset is not ASCII.
+    :returns: The parsed :class:`Identity`, with the original offset token.
+    :raises ValueError: If the identity fields cannot be split as expected
+        or the epoch cannot be parsed as an integer.
+    :raises UnicodeDecodeError: If the offset token is not ASCII.
 
     >>> from prime.commit import _parse_identity
     >>> value = b"Example Author <author@example.com> 1700000000 -0000"
@@ -172,10 +192,14 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitRowIm
         object type and length prefix.
     :param object_format: Repository storage hash algorithm, ``sha1`` or
         ``sha256``.
-    :returns: The parsed commit row and its ordered direct parent OIDs.
+    :returns: A :class:`~prime.db.CommitRowImport` containing the parsed
+    commit row and its direct parent OIDs in header order.
     :raises ValueError: If the object format is unsupported, an object ID
-        is invalid, the payload does not hash to ``oid``, or the parser
-        encounters missing, malformed, or duplicate metadata headers.
+        is invalid, the payload does not hash to ``oid``, the header/message
+        separator is missing, a required header is missing, a singleton
+        metadata header is repeated, or an identity is malformed.
+    :raises UnicodeDecodeError: If a tree or parent OID, an identity offset,
+        or the encoding header value is not ASCII.
 
     >>> from hashlib import sha1
     >>> from prime.commit import parse_commit
@@ -281,23 +305,34 @@ def parse_commit(oid: str, payload: bytes, *, object_format: str) -> CommitRowIm
     )
 
 
-def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitRowImport]:
+def iter_commits(
+    repo: Repo,
+    *,
+    object_format: str,
+    exclude_oids: AbstractSet[str] = frozenset(),
+) -> Iterator[CommitRowImport]:
     """Yield validated commit records from Git's ``rev-list --all`` walk.
 
-    Disable replacement objects during traversal and object reads. Load
-    the revision list before yielding records, then read commit payloads
-    one at a time. Take parent OIDs from the original commit headers, so
-    a shallow boundary can retain parent OIDs even when their objects
-    are unavailable.
+    Load the revision list before yielding records. Skip OIDs in
+    ``exclude_oids`` before requesting their payloads, then read and validate
+    the remaining commits one at a time in revision-list order. By default,
+    the exclusion set is empty.
+
+    Set ``GIT_NO_REPLACE_OBJECTS=1`` in the Git command environment during
+    iteration. Read parent OIDs from the commit headers, preserving their
+    order even when the parent objects are unavailable in a shallow clone.
 
     :param repo: Open repository to read. Keep it open until iteration ends.
     :param object_format: Repository storage hash algorithm, ``sha1`` or
         ``sha256``.
-    :yields: A parsed commit row and its ordered direct parent OIDs.
+    :param exclude_oids: Full commit OIDs to skip before reading or validating
+        their payloads.
+    :yields: A :class:`~prime.db.CommitRowImport` for each non-excluded
+        commit, including its ordered direct parent OIDs.
     :raises git.exc.GitCommandError: If Git fails to enumerate the history
         or read an object.
     :raises ValueError: If an object has an unexpected ID, type, or payload
-        length, or fails commit parsing or validation.
+        length, or its payload fails parsing or validation.
     """
     with repo.git.custom_environment(GIT_NO_REPLACE_OBJECTS="1"):
         logger.debug("Enumerating commits with git rev-list --all")
@@ -305,11 +340,16 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitRowImport]
         logger.debug("Git revision walk found {} commit IDs", len(commit_oids))
 
         for requested_oid in commit_oids:
+            if requested_oid in exclude_oids:
+                continue
+
             oid: str | bytes
             object_type: str
             size: int
             payload: bytes
-            oid, object_type, size, payload = repo.git.get_object_data(requested_oid)
+            oid, object_type, size, payload = repo.git.get_object_data(
+                requested_oid,
+            )
 
             returned_oid: str
             if isinstance(oid, bytes):
@@ -318,7 +358,9 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitRowImport]
                 returned_oid = oid
 
             if returned_oid != requested_oid:
-                raise ValueError(f"{requested_oid}: Git returned object {returned_oid}")
+                raise ValueError(
+                    f"{requested_oid}: Git returned object {returned_oid}",
+                )
             if object_type != b"commit":
                 raise ValueError(
                     f"{requested_oid}: expected a commit, got {object_type!r}"
@@ -334,25 +376,34 @@ def iter_commits(repo: Repo, *, object_format: str) -> Iterator[CommitRowImport]
 
 
 def commits(args: Namespace) -> None:
-    """Import commit metadata and direct parent edges into a Prime database.
+    """Import previously unseen commits and their direct parent edges.
 
-    Create any missing tables before reading the database's saved repository
-    configuration. This can create a database file at the supplied path, but
-    it does not initialize a configuration row or migrate existing tables.
-    The import requires a saved configuration to proceed.
+    Load the existing PRIME database and its saved repository configuration.
+    Take a snapshot of the stored commit OIDs, enumerate the repository with
+    ``git rev-list --all``, and skip matching OIDs before reading their
+    payloads. An empty commits table imports every commit in the walk; a
+    rerun with no new OIDs reads no commit payloads.
 
-    Write commits and parent edges in batches. If a batch fails, earlier
-    committed batches remain in the database. On success, log the number
-    of processed commits, including commits already present.
+    Write commit rows and parent edges in batches. If a batch fails, earlier
+    committed batches remain in the database. On success, log the number of
+    commits processed that were absent from the initial OID snapshot. This
+    count does not guarantee how many rows this invocation inserted if
+    another importer was running concurrently.
 
-    :param args: Parsed ``commit`` arguments. ``input`` is the path to the
-        Prime database whose configuration identifies the source repository.
-    :raises LookupError: If the database has no saved configuration row.
+    Existing commits are not revalidated, and their parent edges are not
+    backfilled by this command.
+
+    :param args: Parsed command arguments. ``args.input`` is the path to the
+        PRIME database whose saved configuration identifies the repository.
+    :raises FileNotFoundError: If the database file does not exist.
+    :raises LookupError: If the configuration lookup finds no saved row.
     :raises RuntimeError: If the configuration schema requires migration or
-        stored commit data conflicts with the imported payload or parent edges.
-    :raises ValueError: If the repository's storage hash algorithm is
-        unsupported or differs from the saved value, or a commit fails
-        validation.
+        stored commit data conflicts with a commit or parent edge being written.
+    :raises ValueError: If the configuration lookup returns ``None``, the
+        repository's storage hash algorithm is unsupported or differs from
+        the saved value, or a commit being imported fails validation.
+    :raises git.exc.GitCommandError: If Git fails to enumerate the history
+        or read a commit object.
     """
     db: RelationalDB = RelationalDB(db_path=Path(args.input))
     db.load()
@@ -361,18 +412,30 @@ def commits(args: Namespace) -> None:
     if config is None:
         raise ValueError("No prime_config table found")
 
+    existing_oids = db.get_commit_oids()
     logger.debug(
-        "Importing Git history from {} into {} (object format: {})",
-        config.repo_path,
+        "Found {} stored commit OIDs in {}",
+        len(existing_oids),
         db.db_path,
-        config.object_format,
     )
 
     with config.get_repo() as repo:
-        commits: Iterator[CommitRowImport] = iter_commits(
+        logger.debug(
+            "Importing Git history from {} into {} (object format: {})",
+            config.repo_path,
+            db.db_path,
+            config.object_format,
+        )
+
+        new_rows = iter_commits(
             repo,
             object_format=config.object_format,
+            exclude_oids=existing_oids,
         )
-        processed = db.write_commits(rows=commits)
+        processed = db.write_commits(rows=new_rows)
 
-    logger.info("Processed {} commits in {}", processed, db.db_path)
+    logger.info(
+        "Processed {} previously unseen commits in {}",
+        processed,
+        db.db_path,
+    )

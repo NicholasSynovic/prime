@@ -58,8 +58,10 @@ def iter_refs(repo: Repo) -> Iterator[RefRow]:
                 if sym_bytes
                 else None
             )
+
             if oid is None and symbolic is None:
                 raise ValueError(f"{name}: ref has no object or symbolic target")
+
             yield RefRow(
                 ref_context=(
                     "configured" if name.startswith(_PRIVATE_PREFIXES) else "shared"
@@ -88,7 +90,13 @@ def iter_refs(repo: Repo) -> Iterator[RefRow]:
                 raise
             head_oid = None
 
-        yield RefRow("configured", "HEAD", head_oid, head_symbolic, peel(head_oid))
+        yield RefRow(
+            "configured",
+            "HEAD",
+            head_oid,
+            head_symbolic,
+            peel(head_oid),
+        )
 
 
 def refs(args: Namespace) -> None:
@@ -123,6 +131,10 @@ def refs(args: Namespace) -> None:
         git_version=git_version,
         batch_size=batch_size,
     )
+
     logger.info(
-        "Captured {} refs in snapshot {} in {}", len(rows), snapshot_id, db.db_path
+        "Captured {} refs in snapshot {} in {}",
+        len(rows),
+        snapshot_id,
+        db.db_path,
     )

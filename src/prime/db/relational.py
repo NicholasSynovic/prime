@@ -478,6 +478,12 @@ class RelationalDB:
         logger.debug("Loaded prime configuration from {}", self.db_path)
         return config
 
+    def get_commit_oids(self) -> set[str]:
+        """Return the OIDs of all stored commits after the schema is loaded."""
+        commits: Table = self.metadata.tables["commits"]
+        with self.engine.connect() as conn:
+            return set(conn.execute(select(commits.c.commit_oid)).scalars())
+
     def get_commits_table_columns(
         self,
         columns: list[str],
